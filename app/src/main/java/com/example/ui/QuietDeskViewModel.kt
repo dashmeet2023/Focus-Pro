@@ -14,6 +14,8 @@ import com.example.data.StudyTask
 import com.example.data.TaskPriority
 import com.example.data.UiState
 import com.example.data.UserProfile
+import com.example.lock.ExitChallengeEngine
+import com.example.lock.ExitChallengeState
 import com.example.lock.FocusLockSnapshot
 import com.example.lock.FocusLockStore
 import com.example.shield.FocusAudioEngine
@@ -102,6 +104,9 @@ class QuietDeskViewModel(
 
     private val _timerState = MutableStateFlow(TimerUiState())
     val timerState: StateFlow<TimerUiState> = _timerState.asStateFlow()
+
+    private val _exitChallengeState = MutableStateFlow<ExitChallengeState?>(null)
+    val exitChallengeState: StateFlow<ExitChallengeState?> = _exitChallengeState.asStateFlow()
 
     private val _effects = Channel<ShieldSideEffect>(Channel.BUFFERED)
     val effects: Flow<ShieldSideEffect> = _effects.receiveAsFlow()
@@ -436,6 +441,7 @@ class QuietDeskViewModel(
         }
 
         accumulatedStudyElapsedMs = 0L
+        _exitChallengeState.value = null
         val current = _timerState.value
         val studySeconds = current.plannedFocusMinutes * 60
         _timerState.update {
@@ -459,17 +465,42 @@ class QuietDeskViewModel(
     fun requestEarlyExit() {
         val current = _timerState.value
         if (current.hardLockActive && current.phase == TimerPhase.STUDY) {
+            if (_exitChallengeState.value == null) {
+                _exitChallengeState.value = ExitChallengeEngine.createInitialState()
+            }
             _timerState.update { it.copy(showExitChallenge = true) }
         } else {
             finishEarlyAndLog(bypassLockCheck = true)
         }
     }
 
+    fun tickExitChallenge() {
+        _exitChallengeState.update { state ->
+            if (state != null && !state.isTimeGatePassed) {
+                ExitChallengeEngine.tickSecond(state)
+            } else {
+                state
+            }
+        }
+    }
+
+    fun submitExitChallengeAnswer(rawAnswer: String) {
+        _exitChallengeState.update { state ->
+            if (state != null && !state.isWorkGatePassed) {
+                ExitChallengeEngine.submitAnswer(state, rawAnswer)
+            } else {
+                state
+            }
+        }
+    }
+
     fun dismissExitChallenge() {
+        _exitChallengeState.value = null
         _timerState.update { it.copy(showExitChallenge = false) }
     }
 
     fun completeExitChallengeAndEnd() {
+        _exitChallengeState.value = null
         lockStore?.clear()
         _effects.trySend(ShieldSideEffect.ReleaseLock)
         _timerState.update { it.copy(showExitChallenge = false) }
@@ -482,6 +513,9 @@ class QuietDeskViewModel(
     ) {
         val current = _timerState.value
         if (current.hardLockActive && !bypassLockCheck) {
+            if (_exitChallengeState.value == null) {
+                _exitChallengeState.value = ExitChallengeEngine.createInitialState()
+            }
             _timerState.update { it.copy(showExitChallenge = true) }
             return
         }
@@ -556,6 +590,7 @@ class QuietDeskViewModel(
         }
 
         accumulatedStudyElapsedMs = 0L
+        _exitChallengeState.value = null
 
         if (current.phase == TimerPhase.STUDY) {
             val loggedMinutes = current.plannedFocusMinutes

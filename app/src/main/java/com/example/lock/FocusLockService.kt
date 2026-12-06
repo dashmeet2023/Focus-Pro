@@ -39,6 +39,8 @@ class FocusLockService : Service() {
     private var guardJob: Job? = null
     private lateinit var lockStore: FocusLockStore
     private var lastRelaunchElapsedMs: Long = 0L
+    private var lastForegroundPackage: String? = null
+    private var lastQueryTime: Long = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -82,6 +84,8 @@ class FocusLockService : Service() {
 
     private fun startGuardLoop() {
         guardJob?.cancel()
+        lastForegroundPackage = null
+        lastQueryTime = 0L
         val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         val usageStatsManager = getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
 
@@ -128,7 +132,14 @@ class FocusLockService : Service() {
         nowWall: Long
     ): String? {
         return try {
-            val events = usageStatsManager.queryEvents(nowWall - 10_000L, nowWall)
+            val queryStart = if (lastQueryTime == 0L || nowWall < lastQueryTime) {
+                nowWall - 10_000L
+            } else {
+                lastQueryTime
+            }
+            val events = usageStatsManager.queryEvents(queryStart, nowWall)
+            lastQueryTime = nowWall
+
             val event = UsageEvents.Event()
             var latestPackage: String? = null
             var latestTimestamp = 0L
@@ -148,10 +159,13 @@ class FocusLockService : Service() {
                     latestPackage = event.packageName
                 }
             }
-            latestPackage
+            if (latestPackage != null) {
+                lastForegroundPackage = latestPackage
+            }
+            lastForegroundPackage
         } catch (e: Exception) {
             Log.w(TAG, "Failed querying usage events: ${e.message}")
-            null
+            lastForegroundPackage
         }
     }
 
@@ -252,8 +266,6 @@ class FocusLockService : Service() {
             "android",
             "com.android.permissioncontroller",
             "com.google.android.permissioncontroller",
-            "com.android.packageinstaller",
-            "com.google.android.packageinstaller",
             "com.android.server.telecom"
         )
 

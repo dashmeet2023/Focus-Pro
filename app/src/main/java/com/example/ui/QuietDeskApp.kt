@@ -47,6 +47,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -190,6 +191,7 @@ private fun AuthenticatedSanctuaryApp(
     )
 
     val timerState by viewModel.timerState.collectAsStateWithLifecycle()
+    val exitChallengeState by viewModel.exitChallengeState.collectAsStateWithLifecycle()
     val profileState by viewModel.profileState.collectAsStateWithLifecycle()
     val tasksState by viewModel.tasksState.collectAsStateWithLifecycle()
     val sessionsState by viewModel.sessionsState.collectAsStateWithLifecycle()
@@ -224,8 +226,10 @@ private fun AuthenticatedSanctuaryApp(
         selectedTab = QuietDeskTab.FOCUS
     }
 
+    val currentTimerState by rememberUpdatedState(timerState)
+
     // Lifecycle observer: refresh permissions, re-pin if previously accepted, and detect leaving app
-    DisposableEffect(lifecycleOwner, timerState.hardLockActive) {
+    DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
@@ -233,7 +237,7 @@ private fun AuthenticatedSanctuaryApp(
                     hasUsageAccess = FocusLockPermissions.hasUsageStatsAccess(context)
                     hasOverlayPermission = FocusLockPermissions.hasOverlayPermission(context)
 
-                    if (timerState.hardLockActive) {
+                    if (currentTimerState.hardLockActive) {
                         if (FocusLockPermissions.isInLockTaskMode(context)) {
                             lockStore.markPinningAccepted()
                         } else if (lockStore.readLock()?.pinningAcceptedOnce == true) {
@@ -250,7 +254,7 @@ private fun AuthenticatedSanctuaryApp(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            if (!timerState.hardLockActive) {
+            if (!currentTimerState.hardLockActive) {
                 DndShieldController.restoreDnd(context)
             }
         }
@@ -542,9 +546,13 @@ private fun AuthenticatedSanctuaryApp(
         )
     }
 
-    if (timerState.showExitChallenge) {
+    val activeChallengeState = exitChallengeState
+    if (timerState.showExitChallenge && activeChallengeState != null) {
         ExitChallengeDialog(
+            state = activeChallengeState,
             remainingStudyTimeFormatted = timerState.formattedTime,
+            onTickSecond = viewModel::tickExitChallenge,
+            onSubmitAnswer = viewModel::submitExitChallengeAnswer,
             onCancelConfirmed = { viewModel.dismissExitChallenge() },
             onChallengePassed = { viewModel.completeExitChallengeAndEnd() }
         )

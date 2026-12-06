@@ -52,6 +52,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,7 +74,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
-import com.example.lock.ExitChallengeEngine
+import com.example.lock.ExitChallengeState
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import kotlinx.coroutines.delay
 
@@ -213,14 +215,18 @@ private fun PermissionActionRow(
 
 @Composable
 fun ExitChallengeDialog(
+    state: ExitChallengeState,
     remainingStudyTimeFormatted: String,
+    onTickSecond: () -> Unit,
+    onSubmitAnswer: (String) -> Unit,
     onCancelConfirmed: () -> Unit,
     onChallengePassed: () -> Unit
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
-    var state by remember { mutableStateOf(ExitChallengeEngine.createInitialState()) }
-    var answerInput by remember { mutableStateOf("") }
-    var showGiveUpConfirm by remember { mutableStateOf(false) }
+    val currentState by rememberUpdatedState(state)
+    val currentOnTickSecond by rememberUpdatedState(onTickSecond)
+    var answerInput by rememberSaveable { mutableStateOf("") }
+    var showGiveUpConfirm by rememberSaveable { mutableStateOf(false) }
     var isScreenVisible by remember { mutableStateOf(true) }
 
     // Challenge clock runs ONLY while the challenge screen is visible
@@ -239,15 +245,15 @@ fun ExitChallengeDialog(
     LaunchedEffect(isScreenVisible) {
         while (isScreenVisible) {
             delay(1000L)
-            if (isScreenVisible && !state.isTimeGatePassed) {
-                state = ExitChallengeEngine.tickSecond(state)
+            if (isScreenVisible && !currentState.isTimeGatePassed) {
+                currentOnTickSecond()
             }
         }
     }
 
     val submitCurrentAnswer = {
         if (answerInput.isNotBlank() && !state.isWorkGatePassed) {
-            state = ExitChallengeEngine.submitAnswer(state, answerInput)
+            onSubmitAnswer(answerInput)
             answerInput = ""
         }
     }
