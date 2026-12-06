@@ -89,7 +89,8 @@
     <string name="shield_auto_dnd_title">Auto-Silence Notifications</string>
     <string name="shield_auto_dnd_desc">Turn on Android Do Not Disturb when starting a focus block and restore it afterward.</string>
     <string name="shield_strict_lock_title">Strict Focus Lock</string>
-    <string name="shield_strict_lock_desc">Detect when you switch away to other apps during study and log a distraction slip.</string>
+    <string name="shield_strict_lock_desc">Locks you inside QuietDesk while the timer runs. Ending early requires a 7-minute challenge.</string>
+    <string name="shield_strict_lock_frozen">Locked during active focus session</string>
     <string name="shield_keep_awake_title">Desk Mode (Keep Screen On)</string>
     <string name="shield_keep_awake_desc">Keep the minimalist timer visible so you never have to unlock your phone and see alerts.</string>
     <string name="shield_daily_goal_title">Daily Study Goal</string>
@@ -101,4 +102,41 @@
     <string name="shield_tip_1">Place your phone flat on your desk with Desk Mode on so the timer anchors your attention.</string>
     <string name="shield_tip_2">Never fight a random thought—park it in the Parking Lot in 2 seconds and return immediately.</string>
     <string name="shield_tip_3">Step away from screens during rest breaks so your working memory consolidates what you studied.</string>
+
+    <!-- Hard Focus Lock & Foreground Notification -->
+    <string name="focus_hard_lock_badge">HARD LOCK ACTIVE</string>
+    <string name="focus_hard_lock_subtitle">Locked until timer finishes</string>
+    <string name="lock_notification_channel_name">Focus Lock Guard</string>
+    <string name="lock_notification_channel_desc">Shows remaining study time while Hard Focus Lock is active.</string>
+    <string name="lock_notification_title">Focus lock active – %1$s left</string>
+    <string name="lock_notification_text">Stay focused inside QuietDesk. Calls and emergency access remain available.</string>
+
+    <!-- Hard Lock Permission Dialog -->
+    <string name="lock_perm_dialog_title">Enable Hard Focus Lock</string>
+    <string name="lock_perm_dialog_body">To stop app-switching during study, QuietDesk needs Usage Access and Display Over Apps. Phone and emergency calls always stay allowed.</string>
+    <string name="lock_perm_usage_btn">Grant Usage Access</string>
+    <string name="lock_perm_overlay_btn">Allow Display Over Apps</string>
+    <string name="lock_perm_allow_cta">Allow</string>
+    <string name="lock_perm_granted_label">Granted</string>
+    <string name="lock_perm_start_full">Start Hard Lock</string>
+    <string name="lock_perm_start_weaker">Start with weaker lock</string>
+
+    <!-- 7-Minute Exit Challenge -->
+    <string name="exit_challenge_title">Exit Challenge</string>
+    <string name="exit_challenge_study_left">Study timer: %1$s remaining</string>
+    <string name="exit_challenge_subtitle">To end a locked study session early, both gates must pass: stay on this screen for 7 minutes and solve every puzzle. Wrong answers add +2 puzzles (max 24).</string>
+    <string name="exit_challenge_unlocks_in">Exit unlocks in %1$s</string>
+    <string name="exit_challenge_time_passed">7-minute time gate passed</string>
+    <string name="exit_challenge_solved_progress">Solved %1$d / %2$d</string>
+    <string name="exit_challenge_answer_hint">Enter numeric answer</string>
+    <string name="exit_challenge_submit_answer">Check Answer</string>
+    <string name="exit_challenge_wrong_penalty">Wrong answer — +2 puzzles added (max 24)</string>
+    <string name="exit_challenge_puzzles_done">All puzzles solved!</string>
+    <string name="exit_challenge_wait_for_timer">Wait %1$s on this screen for the time gate to unlock.</string>
+    <string name="exit_challenge_end_session">End session</string>
+    <string name="exit_challenge_keep_studying">Keep Studying</string>
+    <string name="exit_challenge_give_up_title">Give up exit?</string>
+    <string name="exit_challenge_give_up_body">Give up exit? Progress will be lost.</string>
+    <string name="exit_challenge_give_up_confirm">Return to Study</string>
+    <string name="exit_challenge_stay">Stay on Challenge</string>
 </resources>

@@ -1,10 +1,14 @@
 package com.example.ui
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.os.Build
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -68,15 +72,21 @@ import com.example.data.LocalPreviewDataSource
 import com.example.data.QuietDeskRepository
 import com.example.data.UiState
 import com.example.data.UserProfile
+import com.example.lock.FocusLockPermissions
+import com.example.lock.FocusLockService
+import com.example.lock.FocusLockStore
 import com.example.shield.DndShieldController
 import com.example.ui.focus.FocusScreen
 import com.example.ui.insights.InsightsScreen
+import com.example.ui.lock.ExitChallengeDialog
+import com.example.ui.lock.HardLockPermissionDialog
 import com.example.ui.shield.ShieldProfileScreen
 import com.example.ui.tasks.TasksScreen
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private enum class QuietDeskTab(
@@ -151,6 +161,7 @@ private fun AuthenticatedSanctuaryApp(
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
+    val lockStore = remember(context) { FocusLockStore(context) }
     val snackbarHostState = remember { SnackbarHostState() }
     var isSigningIn by remember { mutableStateOf(false) }
 
@@ -158,10 +169,10 @@ private fun AuthenticatedSanctuaryApp(
         key = sessionKey,
         factory = viewModelFactory {
             initializer {
+                val app = checkNotNull(this[APPLICATION_KEY]) {
+                    "APPLICATION_KEY missing from CreationExtras"
+                }
                 val dataSource = if (isSignedIn) {
-                    val app = checkNotNull(this[APPLICATION_KEY]) {
-                        "APPLICATION_KEY missing from CreationExtras"
-                    }
                     val databaseId = app.getString(R.string.firestore_database_id)
                     val db = FirebaseFirestore.getInstance(databaseId)
                     QuietDeskRepository(db)
@@ -171,7 +182,8 @@ private fun AuthenticatedSanctuaryApp(
                 QuietDeskViewModel(
                     repository = dataSource,
                     currentUserId = currentUserId,
-                    initialDisplayName = userDisplayName
+                    initialDisplayName = userDisplayName,
+                    lockStore = FocusLockStore(app)
                 )
             }
         }
@@ -193,18 +205,41 @@ private fun AuthenticatedSanctuaryApp(
 
     var selectedTab by rememberSaveable { mutableStateOf(QuietDeskTab.FOCUS) }
     var hasDndPermission by remember { mutableStateOf(DndShieldController.hasPolicyAccess(context)) }
+    var hasUsageAccess by remember { mutableStateOf(FocusLockPermissions.hasUsageStatsAccess(context)) }
+    var hasOverlayPermission by remember { mutableStateOf(FocusLockPermissions.hasOverlayPermission(context)) }
+    var showLockPermissionDialog by remember { mutableStateOf(false) }
 
-    // Back button on secondary tabs returns cleanly to Focus screen
-    BackHandler(enabled = selectedTab != QuietDeskTab.FOCUS) {
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+        onResult = { /* Service still runs cleanly even if notification permission is declined */ }
+    )
+
+    // Hard Focus Lock BackHandler: pressing Back while locked opens the 7-minute exit challenge
+    BackHandler(enabled = timerState.hardLockActive) {
+        viewModel.requestEarlyExit()
+    }
+
+    // Standard BackHandler when NOT locked: secondary tabs return cleanly to Focus screen
+    BackHandler(enabled = !timerState.hardLockActive && selectedTab != QuietDeskTab.FOCUS) {
         selectedTab = QuietDeskTab.FOCUS
     }
 
-    // Observe lifecycle: refresh DND permission on resume & detect leaving app in Strict Focus Lock
-    DisposableEffect(lifecycleOwner) {
+    // Lifecycle observer: refresh permissions, re-pin if previously accepted, and detect leaving app
+    DisposableEffect(lifecycleOwner, timerState.hardLockActive) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     hasDndPermission = DndShieldController.hasPolicyAccess(context)
+                    hasUsageAccess = FocusLockPermissions.hasUsageStatsAccess(context)
+                    hasOverlayPermission = FocusLockPermissions.hasOverlayPermission(context)
+
+                    if (timerState.hardLockActive) {
+                        if (FocusLockPermissions.isInLockTaskMode(context)) {
+                            lockStore.markPinningAccepted()
+                        } else if (lockStore.readLock()?.pinningAcceptedOnce == true) {
+                            runCatching { context.findActivity()?.startLockTask() }
+                        }
+                    }
                 }
                 Lifecycle.Event.ON_STOP -> {
                     viewModel.onAppLeftDuringSession()
@@ -215,7 +250,9 @@ private fun AuthenticatedSanctuaryApp(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            DndShieldController.restoreDnd(context)
+            if (!timerState.hardLockActive) {
+                DndShieldController.restoreDnd(context)
+            }
         }
     }
 
@@ -233,7 +270,7 @@ private fun AuthenticatedSanctuaryApp(
         }
     }
 
-    // Handle one-off shield side effects (DND activation, restore, vibration, snackbars)
+    // Handle one-off shield side effects (DND, Hard Focus Lock, vibration, snackbars)
     LaunchedEffect(viewModel) {
         viewModel.effects.collect { effect ->
             when (effect) {
@@ -251,6 +288,39 @@ private fun AuthenticatedSanctuaryApp(
                     DndShieldController.restoreDnd(context)
                     viewModel.updateDndShieldActive(false)
                 }
+                is ShieldSideEffect.EngageLock -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        !FocusLockPermissions.hasPostNotificationsPermission(context)
+                    ) {
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                    if (effect.useGuardService) {
+                        FocusLockService.start(context)
+                    }
+                    val activity = context.findActivity()
+                    if (activity != null) {
+                        runCatching { activity.startLockTask() }
+                        // Detect if the user accepted the system screen pinning prompt once
+                        scope.launch {
+                            delay(700L)
+                            if (FocusLockPermissions.isInLockTaskMode(context)) {
+                                lockStore.markPinningAccepted()
+                            } else {
+                                delay(1600L)
+                                if (FocusLockPermissions.isInLockTaskMode(context)) {
+                                    lockStore.markPinningAccepted()
+                                }
+                            }
+                        }
+                    }
+                }
+                ShieldSideEffect.ReleaseLock -> {
+                    FocusLockService.stop(context)
+                    val activity = context.findActivity()
+                    if (activity != null && FocusLockPermissions.isInLockTaskMode(context)) {
+                        runCatching { activity.stopLockTask() }
+                    }
+                }
                 ShieldSideEffect.SessionCompletedFeedback -> {
                     DndShieldController.vibrateGentle(context)
                 }
@@ -266,6 +336,24 @@ private fun AuthenticatedSanctuaryApp(
             context.startActivity(DndShieldController.createPolicyAccessIntent())
         }
         Unit
+    }
+
+    val handleStartOrResumeClick = {
+        val startingFreshStudy = timerState.status == TimerStatus.IDLE &&
+            timerState.phase == TimerPhase.STUDY
+        if (startingFreshStudy && resolvedProfile.strictFocusEnabled) {
+            val usageOk = FocusLockPermissions.hasUsageStatsAccess(context)
+            val overlayOk = FocusLockPermissions.hasOverlayPermission(context)
+            hasUsageAccess = usageOk
+            hasOverlayPermission = overlayOk
+            if (!usageOk || !overlayOk) {
+                showLockPermissionDialog = true
+            } else {
+                viewModel.startOrResumeTimer(useGuardServiceForHardLock = true)
+            }
+        } else {
+            viewModel.startOrResumeTimer(useGuardServiceForHardLock = false)
+        }
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -342,10 +430,10 @@ private fun AuthenticatedSanctuaryApp(
                             onCustomMinutesChange = viewModel::setCustomMinutes,
                             onSelectSubject = viewModel::selectSubject,
                             onPinTask = viewModel::pinTask,
-                            onStartOrResume = viewModel::startOrResumeTimer,
+                            onStartOrResume = handleStartOrResumeClick,
                             onPause = viewModel::pauseTimer,
-                            onFinishEarly = viewModel::finishEarlyAndLog,
-                            onReset = viewModel::resetTimer,
+                            onFinishEarly = viewModel::requestEarlyExit,
+                            onReset = { viewModel.resetTimer() },
                             onSkipBreak = viewModel::skipBreak,
                             onSelectSoundscape = viewModel::selectSoundscape,
                             onVolumeChange = viewModel::setSoundVolume,
@@ -378,6 +466,7 @@ private fun AuthenticatedSanctuaryApp(
                         QuietDeskTab.SHIELD -> ShieldProfileScreen(
                             isSignedIn = isSignedIn,
                             isSigningIn = isSigningIn,
+                            isHardLocked = timerState.hardLockActive,
                             userDisplayName = userDisplayName,
                             userEmail = userEmail,
                             profile = resolvedProfile,
@@ -418,15 +507,47 @@ private fun AuthenticatedSanctuaryApp(
                                 )
                             },
                             onSignOut = {
-                                DndShieldController.restoreDnd(context)
-                                viewModel.resetTimer()
-                                signOutUser(credentialManager, scope)
+                                if (!timerState.hardLockActive) {
+                                    DndShieldController.restoreDnd(context)
+                                    viewModel.resetTimer()
+                                    signOutUser(credentialManager, scope)
+                                }
                             }
                         )
                     }
                 }
             }
         }
+    }
+
+    if (showLockPermissionDialog) {
+        HardLockPermissionDialog(
+            hasUsageAccess = hasUsageAccess,
+            hasOverlayPermission = hasOverlayPermission,
+            onGrantUsageAccess = {
+                runCatching { context.startActivity(FocusLockPermissions.createUsageAccessIntent()) }
+            },
+            onGrantOverlayPermission = {
+                runCatching { context.startActivity(FocusLockPermissions.createOverlayPermissionIntent(context)) }
+            },
+            onStartFullHardLock = {
+                showLockPermissionDialog = false
+                viewModel.startOrResumeTimer(useGuardServiceForHardLock = true)
+            },
+            onStartWeakerLock = {
+                showLockPermissionDialog = false
+                viewModel.startOrResumeTimer(useGuardServiceForHardLock = false)
+            },
+            onDismiss = { showLockPermissionDialog = false }
+        )
+    }
+
+    if (timerState.showExitChallenge) {
+        ExitChallengeDialog(
+            remainingStudyTimeFormatted = timerState.formattedTime,
+            onCancelConfirmed = { viewModel.dismissExitChallenge() },
+            onChallengePassed = { viewModel.completeExitChallengeAndEnd() }
+        )
     }
 }
 

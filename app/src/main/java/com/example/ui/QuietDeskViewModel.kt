@@ -1,5 +1,6 @@
 package com.example.ui
 
+import android.os.SystemClock
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -13,20 +14,22 @@ import com.example.data.StudyTask
 import com.example.data.TaskPriority
 import com.example.data.UiState
 import com.example.data.UserProfile
+import com.example.lock.FocusLockSnapshot
+import com.example.lock.FocusLockStore
 import com.example.shield.FocusAudioEngine
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -51,7 +54,11 @@ data class TimerUiState(
     val showReturnNudge: Boolean = false,
     val soundscape: SoundscapeType = SoundscapeType.BROWN_NOISE,
     val soundVolume: Float = 0.55f,
-    val dndShieldActive: Boolean = false
+    val dndShieldActive: Boolean = false,
+    val hardLockActive: Boolean = false,
+    val hardLockUseGuardService: Boolean = false,
+    val lockedStrictSnapshot: Boolean = false,
+    val showExitChallenge: Boolean = false
 ) {
     val progress: Float
         get() = if (totalSeconds <= 0) 0f
@@ -71,6 +78,8 @@ data class TimerUiState(
 sealed interface ShieldSideEffect {
     data class ActivateDnd(val shouldActivate: Boolean) : ShieldSideEffect
     data object RestoreDnd : ShieldSideEffect
+    data class EngageLock(val useGuardService: Boolean) : ShieldSideEffect
+    data object ReleaseLock : ShieldSideEffect
     data object SessionCompletedFeedback : ShieldSideEffect
     data class ShowMessage(val message: String) : ShieldSideEffect
 }
@@ -78,18 +87,24 @@ sealed interface ShieldSideEffect {
 class QuietDeskViewModel(
     private val repository: QuietDeskDataSource,
     private val currentUserId: String,
-    initialDisplayName: String
+    initialDisplayName: String,
+    private val lockStore: FocusLockStore? = null
 ) : ViewModel() {
 
     private val audioEngine = FocusAudioEngine()
     private var timerJob: Job? = null
     private var hasAppliedInitialProfileSoundscape = false
 
+    // Deadline-based monotonic timer tracking (SystemClock.elapsedRealtime)
+    private var deadlineElapsedMs: Long = 0L
+    private var runSegmentStartElapsedMs: Long = 0L
+    private var accumulatedStudyElapsedMs: Long = 0L
+
     private val _timerState = MutableStateFlow(TimerUiState())
     val timerState: StateFlow<TimerUiState> = _timerState.asStateFlow()
 
-    private val _effects = MutableSharedFlow<ShieldSideEffect>(extraBufferCapacity = 8)
-    val effects: SharedFlow<ShieldSideEffect> = _effects.asSharedFlow()
+    private val _effects = Channel<ShieldSideEffect>(Channel.BUFFERED)
+    val effects: Flow<ShieldSideEffect> = _effects.receiveAsFlow()
 
     val profileState: StateFlow<UiState<UserProfile>> = repository.observeUserProfile(currentUserId)
         .map<UserProfile?, UiState<UserProfile>> { profile ->
@@ -162,6 +177,50 @@ class QuietDeskViewModel(
         viewModelScope.launch {
             repository.ensureProfileExists(currentUserId, initialDisplayName)
         }
+        restorePersistedLockIfNeeded()
+    }
+
+    private fun restorePersistedLockIfNeeded() {
+        val snapshot = lockStore?.readLock() ?: return
+        val remainingMs = snapshot.endTimeWallMillis - System.currentTimeMillis()
+        if (remainingMs <= 1000L) {
+            lockStore.clear()
+            return
+        }
+
+        val remainingSec = ((remainingMs + 999L) / 1000L).toInt().coerceAtLeast(1)
+        val totalSec = snapshot.totalSeconds.coerceAtLeast(remainingSec)
+        val elapsedSec = (totalSec - remainingSec).coerceAtLeast(0)
+        val restoredMode = FocusMode.fromRaw(snapshot.modeName)
+        val customMins = if (restoredMode == FocusMode.CUSTOM) {
+            (totalSec / 60).coerceIn(5, 120)
+        } else {
+            _timerState.value.customFocusMinutes
+        }
+
+        accumulatedStudyElapsedMs = elapsedSec * 1000L
+
+        _timerState.update {
+            it.copy(
+                mode = restoredMode,
+                customFocusMinutes = customMins,
+                phase = TimerPhase.STUDY,
+                status = TimerStatus.RUNNING,
+                totalSeconds = totalSec,
+                remainingSeconds = remainingSec,
+                elapsedStudySeconds = elapsedSec,
+                selectedSubject = snapshot.subject,
+                pinnedTaskId = snapshot.pinnedTaskId,
+                pinnedTaskTitle = snapshot.pinnedTaskTitle,
+                hardLockActive = true,
+                hardLockUseGuardService = snapshot.useGuardService,
+                lockedStrictSnapshot = true,
+                showExitChallenge = false
+            )
+        }
+
+        startCountdownLoop(remainingMs)
+        _effects.trySend(ShieldSideEffect.EngageLock(snapshot.useGuardService))
     }
 
     private fun unwrapFirestoreErrorOrThrow(error: Throwable): Throwable {
@@ -210,10 +269,12 @@ class QuietDeskViewModel(
     }
 
     fun selectSubject(subject: String) {
+        if (_timerState.value.hardLockActive) return
         _timerState.update { it.copy(selectedSubject = subject) }
     }
 
     fun pinTask(task: StudyTask?) {
+        if (_timerState.value.hardLockActive) return
         _timerState.update {
             it.copy(
                 pinnedTaskId = task?.id,
@@ -238,17 +299,50 @@ class QuietDeskViewModel(
         audioEngine.setVolume(bounded)
     }
 
-    fun startOrResumeTimer() {
+    fun startOrResumeTimer(useGuardServiceForHardLock: Boolean = true) {
         val current = _timerState.value
         if (current.status == TimerStatus.RUNNING) return
 
         val profile = currentProfileOrDefault()
         val isStudy = current.phase == TimerPhase.STUDY
+        val startingFreshStudy = isStudy && current.status == TimerStatus.IDLE
+
+        // Snapshot strictFocusEnabled at session start so mid-session toggles cannot bypass lock
+        val engageHardLock = startingFreshStudy && profile.strictFocusEnabled
+        val nextHardLockActive = if (startingFreshStudy) engageHardLock else current.hardLockActive
+        val nextStrictSnapshot = if (startingFreshStudy) profile.strictFocusEnabled else current.lockedStrictSnapshot
+        val nextUseGuard = if (startingFreshStudy) useGuardServiceForHardLock else current.hardLockUseGuardService
+
+        if (startingFreshStudy) {
+            accumulatedStudyElapsedMs = 0L
+        }
+
+        val remainingMs = current.remainingSeconds * 1000L
+
+        if (engageHardLock) {
+            val endWallMs = System.currentTimeMillis() + remainingMs
+            lockStore?.saveLock(
+                FocusLockSnapshot(
+                    active = true,
+                    endTimeWallMillis = endWallMs,
+                    totalSeconds = current.totalSeconds,
+                    modeName = current.mode.name,
+                    subject = current.selectedSubject,
+                    pinnedTaskId = current.pinnedTaskId,
+                    pinnedTaskTitle = current.pinnedTaskTitle,
+                    pinningAcceptedOnce = false,
+                    useGuardService = useGuardServiceForHardLock
+                )
+            )
+        }
 
         _timerState.update {
             it.copy(
                 status = TimerStatus.RUNNING,
-                showReturnNudge = false
+                showReturnNudge = false,
+                hardLockActive = nextHardLockActive,
+                hardLockUseGuardService = nextUseGuard,
+                lockedStrictSnapshot = nextStrictSnapshot
             )
         }
 
@@ -257,44 +351,91 @@ class QuietDeskViewModel(
                 audioEngine.start(current.soundscape, current.soundVolume)
             }
             if (profile.autoDndEnabled) {
-                _effects.tryEmit(ShieldSideEffect.ActivateDnd(true))
+                _effects.trySend(ShieldSideEffect.ActivateDnd(true))
+            }
+            if (engageHardLock) {
+                _effects.trySend(ShieldSideEffect.EngageLock(useGuardServiceForHardLock))
             }
         }
 
+        startCountdownLoop(remainingMs)
+    }
+
+    private fun startCountdownLoop(remainingMs: Long) {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        deadlineElapsedMs = nowElapsed + remainingMs
+        runSegmentStartElapsedMs = nowElapsed
+
         timerJob?.cancel()
         timerJob = viewModelScope.launch {
-            while (_timerState.value.status == TimerStatus.RUNNING && _timerState.value.remainingSeconds > 0) {
-                delay(1000L)
+            while (_timerState.value.status == TimerStatus.RUNNING) {
+                val now = SystemClock.elapsedRealtime()
+                val remMs = (deadlineElapsedMs - now).coerceAtLeast(0L)
+                val remSec = ((remMs + 999L) / 1000L).toInt()
+
                 _timerState.update { state ->
                     if (state.status != TimerStatus.RUNNING) return@update state
-                    val nextRem = (state.remainingSeconds - 1).coerceAtLeast(0)
-                    val nextElapsed = if (state.phase == TimerPhase.STUDY) {
-                        state.elapsedStudySeconds + 1
-                    } else state.elapsedStudySeconds
-                    state.copy(
-                        remainingSeconds = nextRem,
-                        elapsedStudySeconds = nextElapsed
-                    )
+                    val elapsedSec = if (state.phase == TimerPhase.STUDY) {
+                        val totalElapsedMs = accumulatedStudyElapsedMs + (now - runSegmentStartElapsedMs)
+                        (totalElapsedMs / 1000L).toInt().coerceIn(0, state.totalSeconds)
+                    } else {
+                        state.elapsedStudySeconds
+                    }
+                    if (state.remainingSeconds == remSec && state.elapsedStudySeconds == elapsedSec) {
+                        state
+                    } else {
+                        state.copy(
+                            remainingSeconds = remSec,
+                            elapsedStudySeconds = elapsedSec
+                        )
+                    }
                 }
-            }
-            if (_timerState.value.status == TimerStatus.RUNNING && _timerState.value.remainingSeconds == 0) {
-                onTimerNaturallyFinished()
+
+                if (remMs <= 0L) {
+                    onTimerNaturallyFinished()
+                    break
+                }
+                delay(250L)
             }
         }
     }
 
     fun pauseTimer() {
-        if (_timerState.value.status != TimerStatus.RUNNING) return
+        val current = _timerState.value
+        if (current.status != TimerStatus.RUNNING) return
+        if (current.hardLockActive) return // Hard lock prohibits pausing
+
         timerJob?.cancel()
         audioEngine.stop()
-        _effects.tryEmit(ShieldSideEffect.RestoreDnd)
-        _timerState.update { it.copy(status = TimerStatus.PAUSED, dndShieldActive = false) }
+        _effects.trySend(ShieldSideEffect.RestoreDnd)
+
+        val now = SystemClock.elapsedRealtime()
+        if (current.phase == TimerPhase.STUDY) {
+            accumulatedStudyElapsedMs += (now - runSegmentStartElapsedMs).coerceAtLeast(0L)
+        }
+        val remSec = (((deadlineElapsedMs - now).coerceAtLeast(0L) + 999L) / 1000L).toInt()
+
+        _timerState.update {
+            it.copy(
+                status = TimerStatus.PAUSED,
+                remainingSeconds = remSec,
+                dndShieldActive = false
+            )
+        }
     }
 
-    fun resetTimer() {
+    fun resetTimer(forceUnlock: Boolean = false) {
+        if (_timerState.value.hardLockActive && !forceUnlock) return
+
         timerJob?.cancel()
         audioEngine.stop()
-        _effects.tryEmit(ShieldSideEffect.RestoreDnd)
+        _effects.trySend(ShieldSideEffect.RestoreDnd)
+        if (_timerState.value.hardLockActive || forceUnlock) {
+            lockStore?.clear()
+            _effects.trySend(ShieldSideEffect.ReleaseLock)
+        }
+
+        accumulatedStudyElapsedMs = 0L
         val current = _timerState.value
         val studySeconds = current.plannedFocusMinutes * 60
         _timerState.update {
@@ -306,16 +447,52 @@ class QuietDeskViewModel(
                 elapsedStudySeconds = 0,
                 distractionCount = 0,
                 showReturnNudge = false,
-                dndShieldActive = false
+                dndShieldActive = false,
+                hardLockActive = false,
+                hardLockUseGuardService = false,
+                lockedStrictSnapshot = false,
+                showExitChallenge = false
             )
         }
     }
 
-    fun finishEarlyAndLog() {
+    fun requestEarlyExit() {
         val current = _timerState.value
+        if (current.hardLockActive && current.phase == TimerPhase.STUDY) {
+            _timerState.update { it.copy(showExitChallenge = true) }
+        } else {
+            finishEarlyAndLog(bypassLockCheck = true)
+        }
+    }
+
+    fun dismissExitChallenge() {
+        _timerState.update { it.copy(showExitChallenge = false) }
+    }
+
+    fun completeExitChallengeAndEnd() {
+        lockStore?.clear()
+        _effects.trySend(ShieldSideEffect.ReleaseLock)
+        _timerState.update { it.copy(showExitChallenge = false) }
+        finishEarlyAndLog(bypassLockCheck = true, customMessage = "Exit challenge completed — focus lock released.")
+    }
+
+    fun finishEarlyAndLog(
+        bypassLockCheck: Boolean = false,
+        customMessage: String? = null
+    ) {
+        val current = _timerState.value
+        if (current.hardLockActive && !bypassLockCheck) {
+            _timerState.update { it.copy(showExitChallenge = true) }
+            return
+        }
+
         timerJob?.cancel()
         audioEngine.stop()
-        _effects.tryEmit(ShieldSideEffect.RestoreDnd)
+        _effects.trySend(ShieldSideEffect.RestoreDnd)
+        if (current.hardLockActive) {
+            lockStore?.clear()
+            _effects.trySend(ShieldSideEffect.ReleaseLock)
+        }
 
         if (current.phase == TimerPhase.STUDY && current.elapsedStudySeconds >= 60) {
             val actualMinutes = (current.elapsedStudySeconds / 60.0).roundToInt().coerceAtLeast(1)
@@ -324,15 +501,23 @@ class QuietDeskViewModel(
                 actualMinutes = actualMinutes,
                 completedFull = false
             )
-            _effects.tryEmit(ShieldSideEffect.ShowMessage("Logged $actualMinutes min of ${current.selectedSubject}"))
+            _effects.trySend(
+                ShieldSideEffect.ShowMessage(
+                    customMessage ?: "Logged $actualMinutes min of ${current.selectedSubject}"
+                )
+            )
         } else if (current.phase == TimerPhase.STUDY) {
-            _effects.tryEmit(ShieldSideEffect.ShowMessage("Session reset (under 1 min not logged)"))
+            _effects.trySend(
+                ShieldSideEffect.ShowMessage(
+                    customMessage ?: "Session reset (under 1 min not logged)"
+                )
+            )
         }
-        resetTimer()
+        resetTimer(forceUnlock = true)
     }
 
     fun skipBreak() {
-        resetTimer()
+        resetTimer(forceUnlock = true)
     }
 
     fun updateDndShieldActive(active: Boolean) {
@@ -341,10 +526,9 @@ class QuietDeskViewModel(
 
     fun onAppLeftDuringSession() {
         val current = _timerState.value
-        val profile = currentProfileOrDefault()
         if (current.status == TimerStatus.RUNNING &&
             current.phase == TimerPhase.STUDY &&
-            profile.strictFocusEnabled
+            current.lockedStrictSnapshot
         ) {
             _timerState.update {
                 it.copy(
@@ -363,8 +547,15 @@ class QuietDeskViewModel(
         val current = _timerState.value
         audioEngine.stop()
         audioEngine.playCompletionChime()
-        _effects.tryEmit(ShieldSideEffect.RestoreDnd)
-        _effects.tryEmit(ShieldSideEffect.SessionCompletedFeedback)
+        _effects.trySend(ShieldSideEffect.RestoreDnd)
+        _effects.trySend(ShieldSideEffect.SessionCompletedFeedback)
+
+        if (current.hardLockActive) {
+            lockStore?.clear()
+            _effects.trySend(ShieldSideEffect.ReleaseLock)
+        }
+
+        accumulatedStudyElapsedMs = 0L
 
         if (current.phase == TimerPhase.STUDY) {
             val loggedMinutes = current.plannedFocusMinutes
@@ -373,7 +564,7 @@ class QuietDeskViewModel(
                 actualMinutes = loggedMinutes,
                 completedFull = true
             )
-            // Transition cleanly into Rest Break
+            // Transition cleanly into Rest Break (never locked during BREAK)
             val breakMinutes = if (current.mode == FocusMode.CUSTOM) {
                 (current.customFocusMinutes / 5).coerceIn(3, 15)
             } else {
@@ -388,14 +579,17 @@ class QuietDeskViewModel(
                     elapsedStudySeconds = 0,
                     distractionCount = 0,
                     showReturnNudge = false,
-                    dndShieldActive = false
+                    dndShieldActive = false,
+                    hardLockActive = false,
+                    hardLockUseGuardService = false,
+                    lockedStrictSnapshot = false,
+                    showExitChallenge = false
                 )
             }
-            _effects.tryEmit(
+            _effects.trySend(
                 ShieldSideEffect.ShowMessage("Deep focus complete! $loggedMinutes min logged — enjoy a $breakMinutes min break.")
             )
         } else {
-            // Break finished -> back to Study
             val studyMinutes = current.plannedFocusMinutes
             _timerState.update {
                 it.copy(
@@ -404,10 +598,14 @@ class QuietDeskViewModel(
                     totalSeconds = studyMinutes * 60,
                     remainingSeconds = studyMinutes * 60,
                     elapsedStudySeconds = 0,
-                    dndShieldActive = false
+                    dndShieldActive = false,
+                    hardLockActive = false,
+                    hardLockUseGuardService = false,
+                    lockedStrictSnapshot = false,
+                    showExitChallenge = false
                 )
             }
-            _effects.tryEmit(ShieldSideEffect.ShowMessage("Break finished — ready for your next focus block."))
+            _effects.trySend(ShieldSideEffect.ShowMessage("Break finished — ready for your next focus block."))
         }
     }
 
@@ -428,10 +626,9 @@ class QuietDeskViewModel(
                 taskTitle = state.pinnedTaskTitle
             )
             if (result.isFailure) {
-                _effects.tryEmit(ShieldSideEffect.ShowMessage("Could not sync study session."))
+                _effects.trySend(ShieldSideEffect.ShowMessage("Could not sync study session."))
             }
 
-            // Increment pinned task's completed block count if still present
             val taskId = state.pinnedTaskId
             if (taskId != null && completedFull) {
                 val tasks = (tasksState.value as? UiState.Success)?.data.orEmpty()
@@ -464,7 +661,7 @@ class QuietDeskViewModel(
                 estimatedBlocks = estimatedBlocks
             )
             if (result.isFailure) {
-                _effects.tryEmit(ShieldSideEffect.ShowMessage("Failed to save study goal."))
+                _effects.trySend(ShieldSideEffect.ShowMessage("Failed to save study goal."))
             }
         }
     }
@@ -474,8 +671,8 @@ class QuietDeskViewModel(
             val nextCompleted = !task.completed
             val result = repository.toggleTaskCompleted(currentUserId, task.id, nextCompleted)
             if (result.isFailure) {
-                _effects.tryEmit(ShieldSideEffect.ShowMessage("Could not update task."))
-            } else if (nextCompleted && _timerState.value.pinnedTaskId == task.id) {
+                _effects.trySend(ShieldSideEffect.ShowMessage("Could not update task."))
+            } else if (nextCompleted && _timerState.value.pinnedTaskId == task.id && !_timerState.value.hardLockActive) {
                 pinTask(null)
             }
         }
@@ -483,12 +680,12 @@ class QuietDeskViewModel(
 
     fun deleteStudyTask(task: StudyTask) {
         viewModelScope.launch {
-            if (_timerState.value.pinnedTaskId == task.id) {
+            if (_timerState.value.pinnedTaskId == task.id && !_timerState.value.hardLockActive) {
                 pinTask(null)
             }
             val result = repository.deleteStudyTask(currentUserId, task.id)
             if (result.isFailure) {
-                _effects.tryEmit(ShieldSideEffect.ShowMessage("Could not delete task."))
+                _effects.trySend(ShieldSideEffect.ShowMessage("Could not delete task."))
             }
         }
     }
@@ -500,9 +697,9 @@ class QuietDeskViewModel(
         viewModelScope.launch {
             val result = repository.addParkedThought(currentUserId, content)
             if (result.isSuccess) {
-                _effects.tryEmit(ShieldSideEffect.ShowMessage("Thought parked — back to studying!"))
+                _effects.trySend(ShieldSideEffect.ShowMessage("Thought parked — back to studying!"))
             } else {
-                _effects.tryEmit(ShieldSideEffect.ShowMessage("Could not save parked thought."))
+                _effects.trySend(ShieldSideEffect.ShowMessage("Could not save parked thought."))
             }
         }
     }
@@ -511,7 +708,7 @@ class QuietDeskViewModel(
         viewModelScope.launch {
             val result = repository.toggleThoughtResolved(currentUserId, thought.id, !thought.resolved)
             if (result.isFailure) {
-                _effects.tryEmit(ShieldSideEffect.ShowMessage("Could not update thought."))
+                _effects.trySend(ShieldSideEffect.ShowMessage("Could not update thought."))
             }
         }
     }
@@ -520,7 +717,7 @@ class QuietDeskViewModel(
         viewModelScope.launch {
             val result = repository.deleteParkedThought(currentUserId, thought.id)
             if (result.isFailure) {
-                _effects.tryEmit(ShieldSideEffect.ShowMessage("Could not delete thought."))
+                _effects.trySend(ShieldSideEffect.ShowMessage("Could not delete thought."))
             }
         }
     }
@@ -534,7 +731,7 @@ class QuietDeskViewModel(
             resolved.forEach { thought ->
                 repository.deleteParkedThought(currentUserId, thought.id)
             }
-            _effects.tryEmit(ShieldSideEffect.ShowMessage("Cleared ${resolved.size} handled thoughts"))
+            _effects.trySend(ShieldSideEffect.ShowMessage("Cleared ${resolved.size} handled thoughts"))
         }
     }
 
@@ -544,7 +741,7 @@ class QuietDeskViewModel(
         viewModelScope.launch {
             val result = repository.deleteStudySession(currentUserId, session.id)
             if (result.isFailure) {
-                _effects.tryEmit(ShieldSideEffect.ShowMessage("Could not delete session."))
+                _effects.trySend(ShieldSideEffect.ShowMessage("Could not delete session."))
             }
         }
     }
@@ -559,7 +756,12 @@ class QuietDeskViewModel(
         val current = currentProfileOrDefault()
         val nextGoal = dailyGoalMinutes ?: current.dailyGoalMinutes.toInt()
         val nextDnd = autoDndEnabled ?: current.autoDndEnabled
-        val nextStrict = strictFocusEnabled ?: current.strictFocusEnabled
+        // Freeze strictFocusEnabled while Hard Lock is active
+        val nextStrict = if (_timerState.value.hardLockActive) {
+            current.strictFocusEnabled
+        } else {
+            strictFocusEnabled ?: current.strictFocusEnabled
+        }
         val nextKeep = keepScreenOn ?: current.keepScreenOn
         val nextSound = defaultSoundscape ?: current.soundscapeEnum()
 
@@ -577,7 +779,7 @@ class QuietDeskViewModel(
                 defaultSoundscape = nextSound
             )
             if (result.isFailure) {
-                _effects.tryEmit(ShieldSideEffect.ShowMessage("Could not save shield preferences."))
+                _effects.trySend(ShieldSideEffect.ShowMessage("Could not save shield preferences."))
             }
         }
     }

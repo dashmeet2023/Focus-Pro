@@ -20,11 +20,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DoNotDisturbOn
 import androidx.compose.material.icons.rounded.Lightbulb
-import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Button
@@ -58,6 +58,7 @@ import com.example.data.UserProfile
 fun ShieldProfileScreen(
     isSignedIn: Boolean,
     isSigningIn: Boolean,
+    isHardLocked: Boolean,
     userDisplayName: String,
     userEmail: String?,
     profile: UserProfile,
@@ -144,6 +145,7 @@ fun ShieldProfileScreen(
 
                         OutlinedButton(
                             onClick = onSignOut,
+                            enabled = !isHardLocked,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.testTag("sign_out_button")
                         ) {
@@ -172,7 +174,7 @@ fun ShieldProfileScreen(
                         )
                         Button(
                             onClick = onSignInWithGoogle,
-                            enabled = !isSigningIn,
+                            enabled = !isSigningIn && !isHardLocked,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -187,7 +189,7 @@ fun ShieldProfileScreen(
                                 )
                             } else {
                                 Icon(
-                                    imageVector = Icons.Rounded.Login,
+                                    imageVector = Icons.AutoMirrored.Rounded.Login,
                                     contentDescription = null,
                                     modifier = Modifier.size(18.dp)
                                 )
@@ -239,6 +241,7 @@ fun ShieldProfileScreen(
                     if (!hasDndPermission) {
                         Button(
                             onClick = onOpenDndSettings,
+                            enabled = !isHardLocked,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.testTag("open_dnd_settings_button")
                         ) {
@@ -272,8 +275,13 @@ fun ShieldProfileScreen(
                     ShieldToggleRow(
                         icon = Icons.Rounded.Shield,
                         title = stringResource(R.string.shield_strict_lock_title),
-                        description = stringResource(R.string.shield_strict_lock_desc),
+                        description = if (isHardLocked) {
+                            "${stringResource(R.string.shield_strict_lock_desc)} (${stringResource(R.string.shield_strict_lock_frozen)})"
+                        } else {
+                            stringResource(R.string.shield_strict_lock_desc)
+                        },
                         checked = profile.strictFocusEnabled,
+                        enabled = !isHardLocked,
                         onCheckedChange = onUpdateStrictLock,
                         tag = "toggle_strict_lock"
                     )
@@ -391,6 +399,7 @@ private fun ShieldToggleRow(
     title: String,
     description: String,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
     tag: String
 ) {
@@ -415,6 +424,7 @@ private fun ShieldToggleRow(
         }
         Switch(
             checked = checked,
+            enabled = enabled,
             onCheckedChange = onCheckedChange,
             modifier = Modifier.testTag(tag)
         )

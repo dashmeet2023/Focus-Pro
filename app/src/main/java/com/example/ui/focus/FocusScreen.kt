@@ -42,6 +42,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DoNotDisturbOn
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -163,9 +164,12 @@ fun FocusScreen(
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Text(
-                        text = if (isRunning && isStudyPhase) "Sanctuary Shield Engaged"
-                        else if (!isStudyPhase) "Step away and recharge"
-                        else "Calm focus, zero clutter",
+                        text = when {
+                            timerState.hardLockActive -> stringResource(R.string.focus_hard_lock_subtitle)
+                            isRunning && isStudyPhase -> "Sanctuary Shield Engaged"
+                            !isStudyPhase -> "Step away and recharge"
+                            else -> "Calm focus, zero clutter"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -367,30 +371,48 @@ fun FocusScreen(
                         }
                     }
                     TimerStatus.RUNNING -> {
-                        FilledTonalButton(
-                            onClick = onPause,
-                            shape = RoundedCornerShape(20.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(56.dp)
-                                .testTag("pause_focus_button")
-                        ) {
-                            Icon(Icons.Rounded.Pause, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text(stringResource(R.string.focus_pause), style = MaterialTheme.typography.titleMedium)
-                        }
-                        OutlinedButton(
-                            onClick = onFinishEarly,
-                            shape = RoundedCornerShape(20.dp),
-                            modifier = Modifier
-                                .height(56.dp)
-                                .testTag("finish_early_button")
-                        ) {
-                            Icon(Icons.Rounded.Stop, contentDescription = null)
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = if (isStudyPhase) stringResource(R.string.focus_finish_log) else stringResource(R.string.focus_skip_break)
-                            )
+                        if (timerState.hardLockActive) {
+                            OutlinedButton(
+                                onClick = onFinishEarly,
+                                shape = RoundedCornerShape(20.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(56.dp)
+                                    .testTag("finish_early_button")
+                            ) {
+                                Icon(Icons.Rounded.Lock, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = stringResource(R.string.focus_finish_log),
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                            }
+                        } else {
+                            FilledTonalButton(
+                                onClick = onPause,
+                                shape = RoundedCornerShape(20.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(56.dp)
+                                    .testTag("pause_focus_button")
+                            ) {
+                                Icon(Icons.Rounded.Pause, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text(stringResource(R.string.focus_pause), style = MaterialTheme.typography.titleMedium)
+                            }
+                            OutlinedButton(
+                                onClick = onFinishEarly,
+                                shape = RoundedCornerShape(20.dp),
+                                modifier = Modifier
+                                    .height(56.dp)
+                                    .testTag("finish_early_button")
+                            ) {
+                                Icon(Icons.Rounded.Stop, contentDescription = null)
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = if (isStudyPhase) stringResource(R.string.focus_finish_log) else stringResource(R.string.focus_skip_break)
+                                )
+                            }
                         }
                     }
                     TimerStatus.PAUSED -> {
@@ -986,7 +1008,31 @@ private fun SanctuaryTimerDial(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            if (strictLockEnabled && timerState.phase == TimerPhase.STUDY) {
+            if (timerState.hardLockActive) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.testTag("hard_lock_dial_badge")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = stringResource(R.string.focus_hard_lock_badge),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
+                }
+            } else if (strictLockEnabled && timerState.phase == TimerPhase.STUDY) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
