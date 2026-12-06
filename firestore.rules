@@ -101,6 +101,65 @@ service cloud.firestore {
              isValidTimestamp(data.updatedAt);
     }
 
+    function isValidQuizResult(data) {
+      return data.userId is string &&
+             data.userId == request.auth.uid &&
+             data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.subject is string &&
+             data.subject.size() >= 1 && data.subject.size() <= 50 &&
+             data.score is int &&
+             data.score >= 0 && data.score <= 5 &&
+             data.total is int &&
+             data.total == 5 &&
+             data.score <= data.total &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    function isValidRoomCode(code) {
+      return code is string &&
+             code.size() == 6 &&
+             code.matches('^[A-HJ-KM-NP-Z2-9]{6}$');
+    }
+
+    function isRoomMember(code) {
+      return isSignedIn() &&
+             isValidRoomCode(code) &&
+             exists(/databases/$(database)/documents/rooms/$(code)) &&
+             request.auth.uid in get(/databases/$(database)/documents/rooms/$(code)).data.memberUids;
+    }
+
+    function isValidStudyRoom(data) {
+      return data.hostId is string &&
+             isValidId(data.hostId) &&
+             data.hostName is string &&
+             data.hostName.size() >= 1 && data.hostName.size() <= 80 &&
+             data.focusMinutes is int &&
+             data.focusMinutes >= 5 && data.focusMinutes <= 180 &&
+             data.status is string &&
+             data.status in ['WAITING', 'RUNNING', 'ENDED'] &&
+             (
+               (data.status == 'WAITING' && data.startAt == null) ||
+               (data.status == 'RUNNING' && isValidTimestamp(data.startAt)) ||
+               (data.status == 'ENDED' && (data.startAt == null || isValidTimestamp(data.startAt)))
+             ) &&
+             isValidTimestamp(data.createdAt) &&
+             data.memberUids is list &&
+             data.memberUids.size() >= 0 && data.memberUids.size() <= 20;
+    }
+
+    function isValidRoomMember(data, memberId) {
+      return data.userId is string &&
+             data.userId == request.auth.uid &&
+             data.userId == memberId &&
+             isValidId(data.userId) &&
+             data.displayName is string &&
+             data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             data.state is string &&
+             data.state in ['WAITING', 'FOCUSING', 'QUIT', 'DONE'] &&
+             isValidTimestamp(data.lastSeen) &&
+             isValidTimestamp(data.joinedAt);
+    }
+
     // --- Collection Rules ---
 
     match /users/{userId} {
@@ -226,6 +285,136 @@ service cloud.firestore {
                          );
 
         allow delete: if isOwner(userId) && isValidId(noteId);
+      }
+
+      // AI Recall Quiz Results subcollection (immutable score log)
+      match /quizResults/{resultId} {
+        allow get: if isOwner(userId) && isValidId(resultId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(resultId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'subject', 'score', 'total', 'createdAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'subject', 'score', 'total', 'createdAt'
+                         ]) &&
+                         isValidQuizResult(incoming());
+
+        allow update: if false;
+
+        allow delete: if isOwner(userId) && isValidId(resultId);
+      }
+    }
+
+    // Group Study Rooms collection
+    match /rooms/{code} {
+      // Any signed-in user can look up a room by its 6-char code, but cannot list all rooms
+      allow get: if isSignedIn() && isValidRoomCode(code);
+      allow list: if false;
+
+      // Only the host can create a room (starts in WAITING with host as sole initial member)
+      allow create: if isSignedIn() &&
+                       isValidRoomCode(code) &&
+                       incoming().keys().hasAll([
+                         'hostId', 'hostName', 'focusMinutes', 'status',
+                         'startAt', 'createdAt', 'memberUids'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'hostId', 'hostName', 'focusMinutes', 'status',
+                         'startAt', 'createdAt', 'memberUids'
+                       ]) &&
+                       incoming().hostId == request.auth.uid &&
+                       incoming().status == 'WAITING' &&
+                       incoming().startAt == null &&
+                       incoming().memberUids is list &&
+                       incoming().memberUids.size() == 1 &&
+                       incoming().memberUids[0] == request.auth.uid &&
+                       isValidStudyRoom(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidRoomCode(code) &&
+                       isValidStudyRoom(incoming()) &&
+                       incoming().hostId == existing().hostId &&
+                       incoming().hostName == existing().hostName &&
+                       incoming().focusMinutes == existing().focusMinutes &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         // Action 1: Host starts the room (WAITING -> RUNNING with startAt)
+                         (
+                           existing().hostId == request.auth.uid &&
+                           existing().status == 'WAITING' &&
+                           incoming().status == 'RUNNING' &&
+                           isValidTimestamp(incoming().startAt) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status', 'startAt'])
+                         ) ||
+                         // Action 2: Host ends the room (WAITING/RUNNING -> ENDED)
+                         (
+                           existing().hostId == request.auth.uid &&
+                           existing().status in ['WAITING', 'RUNNING'] &&
+                           incoming().status == 'ENDED' &&
+                           incoming().startAt == existing().startAt &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['status'])
+                         ) ||
+                         // Action 3: Signed-in user joins room (adds ONLY own UID, max 20 members)
+                         (
+                           existing().status in ['WAITING', 'RUNNING'] &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['memberUids']) &&
+                           !(request.auth.uid in existing().memberUids) &&
+                           request.auth.uid in incoming().memberUids &&
+                           incoming().memberUids.size() == existing().memberUids.size() + 1 &&
+                           incoming().memberUids.size() <= 20 &&
+                           incoming().memberUids.hasAll(existing().memberUids)
+                         ) ||
+                         // Action 4: Member leaves a WAITING room (removes ONLY own UID)
+                         (
+                           existing().status == 'WAITING' &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['memberUids']) &&
+                           request.auth.uid in existing().memberUids &&
+                           !(request.auth.uid in incoming().memberUids) &&
+                           incoming().memberUids.size() == existing().memberUids.size() - 1 &&
+                           existing().memberUids.hasAll(incoming().memberUids)
+                         )
+                       );
+
+      allow delete: if false;
+
+      // Room Members subcollection (only room members can read; member writes only own doc)
+      match /members/{memberId} {
+        allow get: if isRoomMember(code) && isValidId(memberId);
+        allow list: if isRoomMember(code);
+
+        allow create: if isOwner(memberId) &&
+                         isValidRoomCode(code) &&
+                         isValidId(memberId) &&
+                         existsAfter(/databases/$(database)/documents/rooms/$(code)) &&
+                         getAfter(/databases/$(database)/documents/rooms/$(code)).data.status in ['WAITING', 'RUNNING'] &&
+                         request.auth.uid in getAfter(/databases/$(database)/documents/rooms/$(code)).data.memberUids &&
+                         getAfter(/databases/$(database)/documents/rooms/$(code)).data.memberUids.size() <= 20 &&
+                         incoming().keys().hasAll([
+                           'userId', 'displayName', 'state', 'lastSeen', 'joinedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'displayName', 'state', 'lastSeen', 'joinedAt'
+                         ]) &&
+                         incoming().state in ['WAITING', 'FOCUSING'] &&
+                         isValidRoomMember(incoming(), memberId);
+
+        allow update: if isOwner(memberId) &&
+                         isValidRoomCode(code) &&
+                         isValidId(memberId) &&
+                         isRoomMember(code) &&
+                         isValidRoomMember(incoming(), memberId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().joinedAt == existing().joinedAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'state', 'lastSeen', 'displayName'
+                         ]);
+
+        allow delete: if isOwner(memberId) &&
+                         isValidRoomCode(code) &&
+                         isValidId(memberId);
       }
     }
   }

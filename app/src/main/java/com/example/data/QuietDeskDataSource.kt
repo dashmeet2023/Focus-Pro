@@ -48,6 +48,37 @@ interface QuietDeskDataSource {
     suspend fun addParkedThought(userId: String, content: String): Result<Unit>
     suspend fun toggleThoughtResolved(userId: String, thoughtId: String, resolved: Boolean): Result<Unit>
     suspend fun deleteParkedThought(userId: String, thoughtId: String): Result<Unit>
+
+    fun observeQuizResults(userId: String): Flow<List<QuizResult>>
+    suspend fun saveQuizResult(
+        userId: String,
+        subject: String,
+        score: Int,
+        total: Int = 5
+    ): Result<Unit>
+
+    // Group Study Rooms
+    suspend fun createStudyRoom(
+        userId: String,
+        displayName: String,
+        focusMinutes: Int
+    ): Result<StudyRoom>
+    suspend fun joinStudyRoom(
+        userId: String,
+        displayName: String,
+        rawCode: String
+    ): Result<StudyRoom>
+    fun observeStudyRoom(code: String): Flow<StudyRoom?>
+    fun observeRoomMembers(code: String): Flow<List<RoomMember>>
+    suspend fun startStudyRoom(userId: String, code: String): Result<Unit>
+    suspend fun endStudyRoom(userId: String, code: String): Result<Unit>
+    suspend fun updateRoomMemberState(
+        userId: String,
+        code: String,
+        state: RoomMemberState
+    ): Result<Unit>
+    suspend fun sendRoomHeartbeat(userId: String, code: String): Result<Unit>
+    suspend fun leaveWaitingRoom(userId: String, code: String): Result<Unit>
 }
 
 /**
@@ -72,6 +103,7 @@ class LocalPreviewDataSource : QuietDeskDataSource {
     private val tasksFlow = MutableStateFlow<List<StudyTask>>(emptyList())
     private val sessionsFlow = MutableStateFlow<List<StudySession>>(emptyList())
     private val thoughtsFlow = MutableStateFlow<List<ParkedThought>>(emptyList())
+    private val quizResultsFlow = MutableStateFlow<List<QuizResult>>(emptyList())
 
     override fun observeUserProfile(userId: String): Flow<UserProfile?> = profileFlow.asStateFlow()
 
@@ -236,4 +268,59 @@ class LocalPreviewDataSource : QuietDeskDataSource {
         thoughtsFlow.update { list -> list.filterNot { it.id == thoughtId } }
         return Result.success(Unit)
     }
+
+    override fun observeQuizResults(userId: String): Flow<List<QuizResult>> = quizResultsFlow.asStateFlow()
+
+    override suspend fun saveQuizResult(
+        userId: String,
+        subject: String,
+        score: Int,
+        total: Int
+    ): Result<Unit> {
+        val safeTotal = total.coerceIn(1, 5)
+        val result = QuizResult(
+            id = UUID.randomUUID().toString(),
+            userId = userId,
+            subject = subject.trim().ifEmpty { "General Study" }.take(50),
+            score = score.coerceIn(0, safeTotal).toLong(),
+            total = safeTotal.toLong(),
+            createdAt = Timestamp.now()
+        )
+        quizResultsFlow.update { list -> listOf(result) + list }
+        return Result.success(Unit)
+    }
+
+    override suspend fun createStudyRoom(
+        userId: String,
+        displayName: String,
+        focusMinutes: Int
+    ): Result<StudyRoom> = Result.failure(StudyRoomException(StudyRoomErrorCode.AUTH_REQUIRED))
+
+    override suspend fun joinStudyRoom(
+        userId: String,
+        displayName: String,
+        rawCode: String
+    ): Result<StudyRoom> = Result.failure(StudyRoomException(StudyRoomErrorCode.AUTH_REQUIRED))
+
+    override fun observeStudyRoom(code: String): Flow<StudyRoom?> = MutableStateFlow(null)
+
+    override fun observeRoomMembers(code: String): Flow<List<RoomMember>> = MutableStateFlow(emptyList())
+
+    override suspend fun startStudyRoom(userId: String, code: String): Result<Unit> =
+        Result.failure(StudyRoomException(StudyRoomErrorCode.AUTH_REQUIRED))
+
+    override suspend fun endStudyRoom(userId: String, code: String): Result<Unit> =
+        Result.failure(StudyRoomException(StudyRoomErrorCode.AUTH_REQUIRED))
+
+    override suspend fun updateRoomMemberState(
+        userId: String,
+        code: String,
+        state: RoomMemberState
+    ): Result<Unit> = Result.failure(StudyRoomException(StudyRoomErrorCode.AUTH_REQUIRED))
+
+    override suspend fun sendRoomHeartbeat(userId: String, code: String): Result<Unit> =
+        Result.failure(StudyRoomException(StudyRoomErrorCode.AUTH_REQUIRED))
+
+    override suspend fun leaveWaitingRoom(userId: String, code: String): Result<Unit> =
+        Result.success(Unit)
 }

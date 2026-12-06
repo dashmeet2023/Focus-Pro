@@ -104,6 +104,40 @@ function validThought(uid) {
   };
 }
 
+function validQuizResult(uid, score = 4, total = 5) {
+  return {
+    userId: uid,
+    subject: "Mathematics",
+    score,
+    total,
+    createdAt: pastDate(5000),
+  };
+}
+
+function validRoom(hostId, overrides = {}) {
+  return {
+    hostId,
+    hostName: "Alice",
+    focusMinutes: 25,
+    status: "WAITING",
+    startAt: null,
+    createdAt: pastDate(5000),
+    memberUids: [hostId],
+    ...overrides,
+  };
+}
+
+function validRoomMember(uid, displayName = "Alice", state = "WAITING") {
+  const now = pastDate(5000);
+  return {
+    userId: uid,
+    displayName,
+    state,
+    lastSeen: now,
+    joinedAt: now,
+  };
+}
+
 // --- UNAUTHENTICATED DENIAL ---
 
 test("Unauthenticated user cannot read or write any QuietDesk collection", async () => {
@@ -120,6 +154,17 @@ test("Unauthenticated user cannot read or write any QuietDesk collection", async
   );
   await assertFails(
     unauthDb.collection("users").doc(ALICE_UID).collection("parking_lot").get()
+  );
+  await assertFails(
+    unauthDb.collection("users").doc(ALICE_UID).collection("quizResults").get()
+  );
+  await assertFails(
+    unauthDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("quizResults")
+      .doc("q_unauth")
+      .set(validQuizResult(ALICE_UID))
   );
 });
 
@@ -319,6 +364,57 @@ test("Owner can create, list, resolve, edit, and delete ParkedThoughts", async (
   await assertSucceeds(thoughtRef.delete());
 });
 
+// --- AI RECALL QUIZ RESULTS TESTS ---
+
+test("Owner can create, list, and delete QuizResults; updates and invalid payloads fail", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const quizCol = aliceDb
+    .collection("users")
+    .doc(ALICE_UID)
+    .collection("quizResults");
+
+  // Empty list query succeeds
+  await assertSucceeds(quizCol.get());
+
+  // Valid scores 0 and 5 succeed
+  const q1 = quizCol.doc("quiz_1");
+  await assertSucceeds(q1.set(validQuizResult(ALICE_UID, 4, 5)));
+  await assertSucceeds(quizCol.doc("quiz_zero").set(validQuizResult(ALICE_UID, 0, 5)));
+  await assertSucceeds(quizCol.doc("quiz_perfect").set(validQuizResult(ALICE_UID, 5, 5)));
+  await assertSucceeds(quizCol.get());
+
+  // Updates are strictly disallowed (immutable score log)
+  await assertFails(q1.update({ score: 5 }));
+
+  // Score out of bounds (<0 or >5) rejected
+  await assertFails(quizCol.doc("quiz_neg").set(validQuizResult(ALICE_UID, -1, 5)));
+  await assertFails(quizCol.doc("quiz_high").set(validQuizResult(ALICE_UID, 6, 5)));
+
+  // Total != 5 rejected
+  await assertFails(quizCol.doc("quiz_total").set(validQuizResult(ALICE_UID, 3, 4)));
+
+  // Extra shadow field rejected
+  await assertFails(
+    quizCol.doc("quiz_shadow").set({
+      ...validQuizResult(ALICE_UID, 4, 5),
+      bonus: true,
+    })
+  );
+
+  // Future timestamp rejected
+  await assertFails(
+    quizCol.doc("quiz_future").set({
+      ...validQuizResult(ALICE_UID, 4, 5),
+      createdAt: new Date(Date.now() + 60000),
+    })
+  );
+
+  // UserId spoofing rejected
+  await assertFails(quizCol.doc("quiz_spoof").set(validQuizResult(BOB_UID, 4, 5)));
+
+  await assertSucceeds(q1.delete());
+});
+
 // --- CROSS-USER ISOLATION TESTS ---
 
 test("Cross-user access is strictly denied across all QuietDesk collections", async () => {
@@ -343,6 +439,12 @@ test("Cross-user access is strictly denied across all QuietDesk collections", as
       .collection("parking_lot")
       .doc("bob_p1")
       .set(validThought(BOB_UID));
+    await adminDb
+      .collection("users")
+      .doc(BOB_UID)
+      .collection("quizResults")
+      .doc("bob_q1")
+      .set(validQuizResult(BOB_UID, 5, 5));
   });
 
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
@@ -370,5 +472,229 @@ test("Cross-user access is strictly denied across all QuietDesk collections", as
   );
   await assertFails(
     aliceDb.collection("users").doc(BOB_UID).collection("parking_lot").get()
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(BOB_UID).collection("quizResults").get()
+  );
+  await assertFails(
+    aliceDb
+      .collection("users")
+      .doc(BOB_UID)
+      .collection("quizResults")
+      .doc("bob_q1")
+      .delete()
+  );
+});
+
+// --- GROUP STUDY ROOMS TESTS ---
+
+test("Group Study Rooms: unauthenticated access and listing rooms are strictly denied", async () => {
+  const code = "K7M4PQ";
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("rooms").doc(code).set(validRoom(ALICE_UID));
+    await db
+      .collection("rooms")
+      .doc(code)
+      .collection("members")
+      .doc(ALICE_UID)
+      .set(validRoomMember(ALICE_UID, "Alice", "WAITING"));
+  });
+
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  await assertFails(unauthDb.collection("rooms").doc(code).get());
+  await assertFails(unauthDb.collection("rooms").get());
+  await assertFails(unauthDb.collection("rooms").doc(code).set(validRoom(ALICE_UID)));
+  await assertFails(
+    unauthDb.collection("rooms").doc(code).collection("members").get()
+  );
+
+  // Any signed-in user can get a room by exact valid code, but CANNOT list rooms
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  await assertSucceeds(bobDb.collection("rooms").doc(code).get());
+  await assertFails(bobDb.collection("rooms").get());
+
+  // Non-member CANNOT read the members subcollection (get or list)
+  await assertFails(
+    bobDb.collection("rooms").doc(code).collection("members").get()
+  );
+  await assertFails(
+    bobDb.collection("rooms").doc(code).collection("members").doc(ALICE_UID).get()
+  );
+});
+
+test("Group Study Rooms: only host can create, start, or end a room; invalid codes and bounds fail", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const code = "AB23CD";
+
+  // Confusing chars (O, I, L, 0, 1) or wrong length fail
+  await assertFails(aliceDb.collection("rooms").doc("ABC01O").set(validRoom(ALICE_UID)));
+  await assertFails(aliceDb.collection("rooms").doc("SHORT").set(validRoom(ALICE_UID)));
+
+  // Out-of-bounds focusMinutes (<5 or >180) fail
+  await assertFails(
+    aliceDb.collection("rooms").doc(code).set(validRoom(ALICE_UID, { focusMinutes: 4 }))
+  );
+  await assertFails(
+    aliceDb.collection("rooms").doc(code).set(validRoom(ALICE_UID, { focusMinutes: 181 }))
+  );
+
+  // Spoofing another hostId fails
+  await assertFails(
+    bobDb.collection("rooms").doc(code).set(validRoom(ALICE_UID))
+  );
+
+  // Host creates room + own member doc in a single batch
+  const createBatch = aliceDb.batch();
+  createBatch.set(aliceDb.collection("rooms").doc(code), validRoom(ALICE_UID));
+  createBatch.set(
+    aliceDb.collection("rooms").doc(code).collection("members").doc(ALICE_UID),
+    validRoomMember(ALICE_UID, "Alice", "WAITING")
+  );
+  await assertSucceeds(createBatch.commit());
+
+  // Non-host CANNOT start or end the room
+  await assertFails(
+    bobDb.collection("rooms").doc(code).update({
+      status: "RUNNING",
+      startAt: pastDate(1000),
+    })
+  );
+  await assertFails(
+    bobDb.collection("rooms").doc(code).update({
+      status: "ENDED",
+    })
+  );
+
+  // Host starts the room (WAITING -> RUNNING with startAt)
+  await assertSucceeds(
+    aliceDb.collection("rooms").doc(code).update({
+      status: "RUNNING",
+      startAt: pastDate(1000),
+    })
+  );
+
+  // Host cannot change immutable focusMinutes or hostId
+  await assertFails(
+    aliceDb.collection("rooms").doc(code).update({
+      focusMinutes: 90,
+    })
+  );
+
+  // Host ends the room (RUNNING -> ENDED)
+  await assertSucceeds(
+    aliceDb.collection("rooms").doc(code).update({
+      status: "ENDED",
+    })
+  );
+
+  // Room deletion is blocked
+  await assertFails(aliceDb.collection("rooms").doc(code).delete());
+});
+
+test("Group Study Rooms: member joins, reads members, updates only own doc, and max 20 members is enforced", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const code = "H9X4W2";
+
+  // Host creates room + member doc
+  const initBatch = aliceDb.batch();
+  initBatch.set(aliceDb.collection("rooms").doc(code), validRoom(ALICE_UID));
+  initBatch.set(
+    aliceDb.collection("rooms").doc(code).collection("members").doc(ALICE_UID),
+    validRoomMember(ALICE_UID, "Alice", "WAITING")
+  );
+  await assertSucceeds(initBatch.commit());
+
+  // Bob joins atomically: adds own UID to memberUids and creates own member doc
+  const joinBatch = bobDb.batch();
+  joinBatch.update(bobDb.collection("rooms").doc(code), {
+    memberUids: [ALICE_UID, BOB_UID],
+  });
+  joinBatch.set(
+    bobDb.collection("rooms").doc(code).collection("members").doc(BOB_UID),
+    validRoomMember(BOB_UID, "Bob", "WAITING")
+  );
+  await assertSucceeds(joinBatch.commit());
+
+  // Now Bob IS a member and can list/get members
+  await assertSucceeds(
+    bobDb.collection("rooms").doc(code).collection("members").get()
+  );
+
+  // Bob can update ONLY his own member doc (heartbeat & state transitions)
+  await assertSucceeds(
+    bobDb.collection("rooms").doc(code).collection("members").doc(BOB_UID).update({
+      state: "FOCUSING",
+      lastSeen: pastDate(800),
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("rooms").doc(code).collection("members").doc(BOB_UID).update({
+      state: "QUIT",
+      lastSeen: pastDate(500),
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("rooms").doc(code).collection("members").doc(BOB_UID).update({
+      state: "DONE",
+      lastSeen: pastDate(300),
+    })
+  );
+
+  // Bob CANNOT write or update Alice's member doc
+  await assertFails(
+    bobDb.collection("rooms").doc(code).collection("members").doc(ALICE_UID).update({
+      state: "QUIT",
+      lastSeen: pastDate(200),
+    })
+  );
+  await assertFails(
+    bobDb.collection("rooms").doc(code).collection("members").doc(ALICE_UID).delete()
+  );
+
+  // Max 20 members enforcement: seed a room with 19 members, 20th succeeds, 21st fails
+  const fullCode = "M8N7P6";
+  const nineteenUids = Array.from({ length: 19 }, (_, idx) => `member_${idx + 1}`);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("rooms").doc(fullCode).set(
+      validRoom("member_1", { memberUids: nineteenUids })
+    );
+  });
+
+  // 20th member succeeds
+  const user20 = "member_20";
+  const db20 = testEnv.authenticatedContext(user20).firestore();
+  const batch20 = db20.batch();
+  batch20.update(db20.collection("rooms").doc(fullCode), {
+    memberUids: [...nineteenUids, user20],
+  });
+  batch20.set(
+    db20.collection("rooms").doc(fullCode).collection("members").doc(user20),
+    validRoomMember(user20, "Student 20", "WAITING")
+  );
+  await assertSucceeds(batch20.commit());
+
+  // 21st member fails (both room update and direct member doc creation)
+  const user21 = "member_21";
+  const db21 = testEnv.authenticatedContext(user21).firestore();
+  const batch21 = db21.batch();
+  batch21.update(db21.collection("rooms").doc(fullCode), {
+    memberUids: [...nineteenUids, user20, user21],
+  });
+  batch21.set(
+    db21.collection("rooms").doc(fullCode).collection("members").doc(user21),
+    validRoomMember(user21, "Student 21", "WAITING")
+  );
+  await assertFails(batch21.commit());
+
+  await assertFails(
+    db21
+      .collection("rooms")
+      .doc(fullCode)
+      .collection("members")
+      .doc(user21)
+      .set(validRoomMember(user21, "Student 21", "WAITING"))
   );
 });

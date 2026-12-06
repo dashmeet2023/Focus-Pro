@@ -113,7 +113,7 @@ class FocusLockService : Service() {
                     FocusLockPermissions.hasUsageStatsAccess(this@FocusLockService)
                 ) {
                     val fgPackage = detectCurrentForegroundPackage(usageStatsManager, nowWall)
-                    if (fgPackage != null && !isAllowlistedPackage(fgPackage)) {
+                    if (fgPackage != null && !isAllowlistedPackage(fgPackage, snapshot.allowedPackages)) {
                         val nowMonotonic = android.os.SystemClock.elapsedRealtime()
                         if (nowMonotonic - lastRelaunchElapsedMs >= 850L) {
                             lastRelaunchElapsedMs = nowMonotonic
@@ -169,9 +169,13 @@ class FocusLockService : Service() {
         }
     }
 
-    private fun isAllowlistedPackage(pkg: String): Boolean {
+    private fun isAllowlistedPackage(
+        pkg: String,
+        allowedSnapshotPackages: Set<String>
+    ): Boolean {
         if (pkg == packageName) return true
         if (pkg in STATIC_ALLOWLIST) return true
+        if (pkg in allowedSnapshotPackages) return true
         val dialerPkg = resolveDefaultDialerPackage()
         if (dialerPkg != null && pkg == dialerPkg) return true
         if (pkg.contains("permissioncontroller", ignoreCase = true)) return true

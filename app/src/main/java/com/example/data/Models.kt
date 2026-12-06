@@ -126,3 +126,83 @@ data class ParkedThought(
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
+
+@Keep
+@IgnoreExtraProperties
+data class QuizResult(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val subject: String = "General Study",
+    val score: Long = 0L,
+    val total: Long = 5L,
+    @ServerTimestamp val createdAt: Timestamp? = null
+)
+
+enum class RoomStatus {
+    WAITING,
+    RUNNING,
+    ENDED;
+
+    companion object {
+        fun fromRaw(raw: String?): RoomStatus =
+            entries.firstOrNull { it.name == raw } ?: WAITING
+    }
+}
+
+enum class RoomMemberState {
+    WAITING,
+    FOCUSING,
+    QUIT,
+    DONE;
+
+    companion object {
+        fun fromRaw(raw: String?): RoomMemberState =
+            entries.firstOrNull { it.name == raw } ?: WAITING
+    }
+}
+
+@Keep
+@IgnoreExtraProperties
+data class StudyRoom(
+    @DocumentId val code: String = "",
+    val hostId: String = "",
+    val hostName: String = "Host",
+    val focusMinutes: Long = 25L,
+    val status: String = RoomStatus.WAITING.name,
+    val startAt: Timestamp? = null,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    val memberUids: List<String> = emptyList()
+) {
+    fun statusEnum(): RoomStatus = RoomStatus.fromRaw(status)
+}
+
+@Keep
+@IgnoreExtraProperties
+data class RoomMember(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val displayName: String = "Scholar",
+    val state: String = RoomMemberState.WAITING.name,
+    @ServerTimestamp val lastSeen: Timestamp? = null,
+    @ServerTimestamp val joinedAt: Timestamp? = null
+) {
+    fun stateEnum(): RoomMemberState = RoomMemberState.fromRaw(state)
+}
+
+enum class StudyRoomErrorCode {
+    INVALID_CODE,
+    NOT_FOUND,
+    ROOM_ENDED,
+    ROOM_FULL,
+    SESSION_EXPIRED,
+    OFFLINE,
+    AUTH_REQUIRED,
+    NOT_HOST,
+    UNKNOWN
+}
+
+class StudyRoomException(
+    val errorCode: StudyRoomErrorCode,
+    message: String? = null,
+    cause: Throwable? = null
+) : Exception(message ?: errorCode.name, cause)

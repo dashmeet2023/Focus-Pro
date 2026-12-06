@@ -29,6 +29,8 @@ class QuietDeskRepository(
         )
     )
 
+    private val roomRepo = StudyRoomRepository(db, auth)
+
     private fun requireUserId(expectedUid: String? = null): String {
         val uid = auth.currentUser?.uid
             ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
@@ -461,4 +463,100 @@ class QuietDeskRepository(
             Result.failure(e)
         }
     }
+
+    // --- AI RECALL QUIZ RESULTS ---
+
+    override fun observeQuizResults(userId: String): Flow<List<QuizResult>> = flow {
+        val uid = requireUserId(userId)
+        val path = "users/$uid/quizResults"
+        emitAll(
+            db.collection("users").document(uid).collection("quizResults")
+                .snapshots()
+                .map { snapshot ->
+                    snapshot.toObjects(
+                        QuizResult::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    ).sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    override suspend fun saveQuizResult(
+        userId: String,
+        subject: String,
+        score: Int,
+        total: Int
+    ): Result<Unit> {
+        var docPath = "users/$userId/quizResults"
+        return try {
+            val uid = requireUserId(userId)
+            val safeSubject = subject.trim().ifEmpty { "General Study" }.take(50)
+            val safeTotal = 5L
+            val safeScore = score.coerceIn(0, 5).toLong()
+
+            val docRef = db.collection("users").document(uid).collection("quizResults").document()
+            docPath = docRef.path
+            val payload = mapOf(
+                "userId" to uid,
+                "subject" to safeSubject,
+                "score" to safeScore,
+                "total" to safeTotal,
+                "createdAt" to FieldValue.serverTimestamp()
+            )
+            docRef.set(payload).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    // --- GROUP STUDY ROOMS ---
+
+    override suspend fun createStudyRoom(
+        userId: String,
+        displayName: String,
+        focusMinutes: Int
+    ): Result<StudyRoom> = roomRepo.createStudyRoom(userId, displayName, focusMinutes)
+
+    override suspend fun joinStudyRoom(
+        userId: String,
+        displayName: String,
+        rawCode: String
+    ): Result<StudyRoom> = roomRepo.joinStudyRoom(userId, displayName, rawCode)
+
+    override fun observeStudyRoom(code: String): Flow<StudyRoom?> = roomRepo.observeStudyRoom(code)
+
+    override fun observeRoomMembers(code: String): Flow<List<RoomMember>> = roomRepo.observeRoomMembers(code)
+
+    override suspend fun startStudyRoom(userId: String, code: String): Result<Unit> =
+        roomRepo.startStudyRoom(userId, code)
+
+    override suspend fun endStudyRoom(userId: String, code: String): Result<Unit> =
+        roomRepo.endStudyRoom(userId, code)
+
+    override suspend fun updateRoomMemberState(
+        userId: String,
+        code: String,
+        state: RoomMemberState
+    ): Result<Unit> = roomRepo.updateRoomMemberState(userId, code, state)
+
+    override suspend fun sendRoomHeartbeat(userId: String, code: String): Result<Unit> =
+        roomRepo.sendRoomHeartbeat(userId, code)
+
+    override suspend fun leaveWaitingRoom(userId: String, code: String): Result<Unit> =
+        roomRepo.leaveWaitingRoom(userId, code)
 }

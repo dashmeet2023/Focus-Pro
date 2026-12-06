@@ -13,12 +13,15 @@ data class FocusLockSnapshot(
     val pinnedTaskId: String?,
     val pinnedTaskTitle: String?,
     val pinningAcceptedOnce: Boolean,
-    val useGuardService: Boolean
+    val useGuardService: Boolean,
+    val allowedPackages: Set<String> = emptySet(),
+    val temporarilyUnpinnedForAllowedApp: Boolean = false,
+    val activeRoomCode: String? = null
 )
 
 /**
- * Persists Hard Focus Lock session state synchronously via SharedPreferences.commit()
- * so process death or device reboot never clears an active lock prematurely.
+ * Persists Hard Focus Lock session state and local allowed-apps configuration synchronously
+ * via SharedPreferences.commit() so process death or device reboot never loses state.
  */
 class FocusLockStore(context: Context) {
     private val prefs: SharedPreferences = context.applicationContext.getSharedPreferences(
@@ -38,6 +41,9 @@ class FocusLockStore(context: Context) {
             .putString(KEY_PINNED_TASK_TITLE, snapshot.pinnedTaskTitle)
             .putBoolean(KEY_PINNING_ACCEPTED, snapshot.pinningAcceptedOnce)
             .putBoolean(KEY_USE_GUARD_SERVICE, snapshot.useGuardService)
+            .putStringSet(KEY_SNAPSHOT_ALLOWED_PACKAGES, HashSet(snapshot.allowedPackages))
+            .putBoolean(KEY_TEMP_UNPINNED_FOR_ALLOWED_APP, snapshot.temporarilyUnpinnedForAllowedApp)
+            .putString(KEY_ACTIVE_ROOM_CODE, snapshot.activeRoomCode)
             .commit()
     }
 
@@ -46,6 +52,9 @@ class FocusLockStore(context: Context) {
         val endMs = prefs.getLong(KEY_END_WALL_MS, 0L)
         val totalSec = prefs.getInt(KEY_TOTAL_SECONDS, 0)
         if (endMs <= 0L || totalSec <= 0) return null
+        val allowed = prefs.getStringSet(KEY_SNAPSHOT_ALLOWED_PACKAGES, emptySet())
+            ?.toSet()
+            .orEmpty()
         return FocusLockSnapshot(
             active = true,
             endTimeWallMillis = endMs,
@@ -55,7 +64,10 @@ class FocusLockStore(context: Context) {
             pinnedTaskId = prefs.getString(KEY_PINNED_TASK_ID, null),
             pinnedTaskTitle = prefs.getString(KEY_PINNED_TASK_TITLE, null),
             pinningAcceptedOnce = prefs.getBoolean(KEY_PINNING_ACCEPTED, false),
-            useGuardService = prefs.getBoolean(KEY_USE_GUARD_SERVICE, true)
+            useGuardService = prefs.getBoolean(KEY_USE_GUARD_SERVICE, true),
+            allowedPackages = allowed,
+            temporarilyUnpinnedForAllowedApp = prefs.getBoolean(KEY_TEMP_UNPINNED_FOR_ALLOWED_APP, false),
+            activeRoomCode = prefs.getString(KEY_ACTIVE_ROOM_CODE, null)
         )
     }
 
@@ -68,8 +80,48 @@ class FocusLockStore(context: Context) {
     }
 
     @SuppressLint("ApplySharedPref")
+    fun setTemporarilyUnpinnedForAllowedApp(unpinned: Boolean): Boolean {
+        if (unpinned && !prefs.getBoolean(KEY_ACTIVE, false)) return false
+        return prefs.edit()
+            .putBoolean(KEY_TEMP_UNPINNED_FOR_ALLOWED_APP, unpinned)
+            .commit()
+    }
+
+    fun readConfiguredAllowedApps(): Set<String> {
+        return prefs.getStringSet(KEY_CONFIGURED_ALLOWED_APPS, emptySet())
+            ?.take(AllowedAppsProvider.MAX_ALLOWED_APPS)
+            ?.toSet()
+            .orEmpty()
+    }
+
+    @SuppressLint("ApplySharedPref")
+    fun saveConfiguredAllowedApps(packages: Set<String>): Boolean {
+        val bounded = packages.take(AllowedAppsProvider.MAX_ALLOWED_APPS)
+        return prefs.edit()
+            .putStringSet(KEY_CONFIGURED_ALLOWED_APPS, HashSet(bounded))
+            .commit()
+    }
+
+    /**
+     * Clears only the active lock session state, preserving the user's locally saved
+     * Allowed Apps configuration for future sessions.
+     */
+    @SuppressLint("ApplySharedPref")
     fun clear(): Boolean {
-        return prefs.edit().clear().commit()
+        return prefs.edit()
+            .remove(KEY_ACTIVE)
+            .remove(KEY_END_WALL_MS)
+            .remove(KEY_TOTAL_SECONDS)
+            .remove(KEY_MODE)
+            .remove(KEY_SUBJECT)
+            .remove(KEY_PINNED_TASK_ID)
+            .remove(KEY_PINNED_TASK_TITLE)
+            .remove(KEY_PINNING_ACCEPTED)
+            .remove(KEY_USE_GUARD_SERVICE)
+            .remove(KEY_SNAPSHOT_ALLOWED_PACKAGES)
+            .remove(KEY_TEMP_UNPINNED_FOR_ALLOWED_APP)
+            .remove(KEY_ACTIVE_ROOM_CODE)
+            .commit()
     }
 
     private companion object {
@@ -83,5 +135,9 @@ class FocusLockStore(context: Context) {
         const val KEY_PINNED_TASK_TITLE = "pinned_task_title"
         const val KEY_PINNING_ACCEPTED = "pinning_accepted_once"
         const val KEY_USE_GUARD_SERVICE = "use_guard_service"
+        const val KEY_SNAPSHOT_ALLOWED_PACKAGES = "snapshot_allowed_packages"
+        const val KEY_TEMP_UNPINNED_FOR_ALLOWED_APP = "temporarily_unpinned_for_allowed_app"
+        const val KEY_ACTIVE_ROOM_CODE = "active_room_code"
+        const val KEY_CONFIGURED_ALLOWED_APPS = "configured_allowed_apps"
     }
 }

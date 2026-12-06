@@ -2,8 +2,11 @@ package com.example.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.os.Build
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
@@ -73,6 +76,7 @@ import com.example.data.LocalPreviewDataSource
 import com.example.data.QuietDeskRepository
 import com.example.data.UiState
 import com.example.data.UserProfile
+import com.example.lock.AllowedAppsProvider
 import com.example.lock.FocusLockPermissions
 import com.example.lock.FocusLockService
 import com.example.lock.FocusLockStore
@@ -81,6 +85,9 @@ import com.example.ui.focus.FocusScreen
 import com.example.ui.insights.InsightsScreen
 import com.example.ui.lock.ExitChallengeDialog
 import com.example.ui.lock.HardLockPermissionDialog
+import com.example.ui.quiz.RecallQuizDialog
+import com.example.ui.rooms.RoomResultsDialog
+import com.example.ui.rooms.StudyRoomModalDialog
 import com.example.ui.shield.ShieldProfileScreen
 import com.example.ui.tasks.TasksScreen
 import com.google.firebase.Firebase
@@ -192,10 +199,14 @@ private fun AuthenticatedSanctuaryApp(
 
     val timerState by viewModel.timerState.collectAsStateWithLifecycle()
     val exitChallengeState by viewModel.exitChallengeState.collectAsStateWithLifecycle()
+    val configuredAllowedApps by viewModel.configuredAllowedApps.collectAsStateWithLifecycle()
+    val breakQuizState by viewModel.breakQuizState.collectAsStateWithLifecycle()
+    val roomState by viewModel.roomState.collectAsStateWithLifecycle()
     val profileState by viewModel.profileState.collectAsStateWithLifecycle()
     val tasksState by viewModel.tasksState.collectAsStateWithLifecycle()
     val sessionsState by viewModel.sessionsState.collectAsStateWithLifecycle()
     val parkingLotState by viewModel.parkingLotState.collectAsStateWithLifecycle()
+    val quizResultsState by viewModel.quizResultsState.collectAsStateWithLifecycle()
 
     val resolvedProfile = (profileState as? UiState.Success)?.data
         ?: UserProfile(userId = currentUserId, displayName = userDisplayName)
@@ -238,15 +249,24 @@ private fun AuthenticatedSanctuaryApp(
                     hasOverlayPermission = FocusLockPermissions.hasOverlayPermission(context)
 
                     if (currentTimerState.hardLockActive) {
+                        val snapshot = lockStore.readLock()
                         if (FocusLockPermissions.isInLockTaskMode(context)) {
                             lockStore.markPinningAccepted()
-                        } else if (lockStore.readLock()?.pinningAcceptedOnce == true) {
+                            if (snapshot?.temporarilyUnpinnedForAllowedApp == true) {
+                                lockStore.setTemporarilyUnpinnedForAllowedApp(false)
+                            }
+                        } else if (snapshot?.temporarilyUnpinnedForAllowedApp == true) {
+                            lockStore.setTemporarilyUnpinnedForAllowedApp(false)
+                            runCatching { context.findActivity()?.startLockTask() }
+                        } else if (snapshot?.pinningAcceptedOnce == true) {
                             runCatching { context.findActivity()?.startLockTask() }
                         }
                     }
                 }
                 Lifecycle.Event.ON_STOP -> {
-                    viewModel.onAppLeftDuringSession()
+                    if (lockStore.readLock()?.temporarilyUnpinnedForAllowedApp != true) {
+                        viewModel.onAppLeftDuringSession()
+                    }
                 }
                 else -> Unit
             }
@@ -328,11 +348,60 @@ private fun AuthenticatedSanctuaryApp(
                 ShieldSideEffect.SessionCompletedFeedback -> {
                     DndShieldController.vibrateGentle(context)
                 }
+                ShieldSideEffect.StartSyncedRoomTimer -> {
+                    selectedTab = QuietDeskTab.FOCUS
+                    val usageOk = FocusLockPermissions.hasUsageStatsAccess(context)
+                    val overlayOk = FocusLockPermissions.hasOverlayPermission(context)
+                    hasUsageAccess = usageOk
+                    hasOverlayPermission = overlayOk
+                    viewModel.startOrResumeTimer(useGuardServiceForHardLock = usageOk && overlayOk)
+                }
                 is ShieldSideEffect.ShowMessage -> {
                     snackbarHostState.showSnackbar(effect.message)
                 }
             }
         }
+    }
+
+    val handleShareRoomCode: (String, Int) -> Unit = { code, focusMinutes ->
+        val shareText = context.getString(R.string.rooms_share_message, focusMinutes, code)
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, shareText)
+        }
+        val chooser = Intent.createChooser(
+            sendIntent,
+            context.getString(R.string.rooms_share_chooser_title)
+        )
+        runCatching { context.startActivity(chooser) }
+    }
+
+    val handleCopyRoomCode: (String) -> Unit = { code ->
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        clipboard?.setPrimaryClip(ClipData.newPlainText("QuietDesk Room Code", code))
+        scope.launch {
+            snackbarHostState.showSnackbar(context.getString(R.string.rooms_code_copied))
+        }
+    }
+
+    val triggerGoogleSignIn = {
+        isSigningIn = true
+        onGoogleSignInClicked(
+            context = context,
+            credentialManager = credentialManager,
+            onAuthSuccess = {
+                isSigningIn = false
+                onAuthStateUpdated()
+            },
+            onAuthError = { msg ->
+                isSigningIn = false
+                scope.launch { snackbarHostState.showSnackbar(msg) }
+            },
+            scope = scope,
+            onAuthCancelled = {
+                isSigningIn = false
+            }
+        )
     }
 
     val openDndSettings = {
@@ -357,6 +426,33 @@ private fun AuthenticatedSanctuaryApp(
             }
         } else {
             viewModel.startOrResumeTimer(useGuardServiceForHardLock = false)
+        }
+    }
+
+    val handleLaunchAllowedApp: (String) -> Unit = { targetPackage ->
+        val snapshot = lockStore.readLock()
+        if (timerState.hardLockActive &&
+            timerState.hardLockUseGuardService &&
+            targetPackage in timerState.lockedAllowedPackages &&
+            snapshot?.active == true
+        ) {
+            val activity = context.findActivity()
+            if (activity != null && FocusLockPermissions.isInLockTaskMode(context)) {
+                runCatching { activity.stopLockTask() }
+            }
+            lockStore.setTemporarilyUnpinnedForAllowedApp(true)
+            val launched = AllowedAppsProvider.launchAllowedApp(context, targetPackage)
+            if (!launched) {
+                lockStore.setTemporarilyUnpinnedForAllowedApp(false)
+                if (activity != null && snapshot.pinningAcceptedOnce) {
+                    runCatching { activity.startLockTask() }
+                }
+                scope.launch {
+                    snackbarHostState.showSnackbar(
+                        context.getString(R.string.focus_allowed_app_launch_failed)
+                    )
+                }
+            }
         }
     }
 
@@ -426,6 +522,9 @@ private fun AuthenticatedSanctuaryApp(
                     when (selectedTab) {
                         QuietDeskTab.FOCUS -> FocusScreen(
                             timerState = timerState,
+                            breakQuizState = breakQuizState,
+                            roomState = roomState,
+                            currentUserId = currentUserId,
                             profile = resolvedProfile,
                             activeTasks = activeTasks,
                             hasDndPermission = hasDndPermission,
@@ -444,7 +543,13 @@ private fun AuthenticatedSanctuaryApp(
                             onParkThought = viewModel::parkThought,
                             onDismissReturnNudge = viewModel::dismissReturnNudge,
                             onOpenDndSettings = openDndSettings,
-                            onCompletePinnedTask = viewModel::toggleTaskCompleted
+                            onCompletePinnedTask = viewModel::toggleTaskCompleted,
+                            onLaunchAllowedApp = handleLaunchAllowedApp,
+                            onBreakQuizInputChange = viewModel::updateBreakQuizInput,
+                            onGenerateBreakQuiz = viewModel::generateBreakQuiz,
+                            onOpenRooms = viewModel::openRoomsModal,
+                            onShareRoomCode = handleShareRoomCode,
+                            onLeaveRoom = viewModel::leaveStudyRoom
                         )
                         QuietDeskTab.TASKS -> TasksScreen(
                             tasksState = tasksState,
@@ -464,6 +569,7 @@ private fun AuthenticatedSanctuaryApp(
                         )
                         QuietDeskTab.INSIGHTS -> InsightsScreen(
                             sessionsState = sessionsState,
+                            quizResultsState = quizResultsState,
                             profile = resolvedProfile,
                             onDeleteSession = viewModel::deleteSession
                         )
@@ -475,6 +581,7 @@ private fun AuthenticatedSanctuaryApp(
                             userEmail = userEmail,
                             profile = resolvedProfile,
                             hasDndPermission = hasDndPermission,
+                            allowedApps = configuredAllowedApps,
                             onOpenDndSettings = openDndSettings,
                             onUpdateAutoDnd = { enabled ->
                                 viewModel.updatePreferences(autoDndEnabled = enabled)
@@ -482,6 +589,7 @@ private fun AuthenticatedSanctuaryApp(
                             onUpdateStrictLock = { enabled ->
                                 viewModel.updatePreferences(strictFocusEnabled = enabled)
                             },
+                            onUpdateAllowedApps = viewModel::updateConfiguredAllowedApps,
                             onUpdateKeepScreenOn = { enabled ->
                                 viewModel.updatePreferences(keepScreenOn = enabled)
                             },
@@ -491,27 +599,10 @@ private fun AuthenticatedSanctuaryApp(
                             onUpdateDefaultSoundscape = { sound ->
                                 viewModel.updatePreferences(defaultSoundscape = sound)
                             },
-                            onSignInWithGoogle = {
-                                isSigningIn = true
-                                onGoogleSignInClicked(
-                                    context = context,
-                                    credentialManager = credentialManager,
-                                    onAuthSuccess = {
-                                        isSigningIn = false
-                                        onAuthStateUpdated()
-                                    },
-                                    onAuthError = { msg ->
-                                        isSigningIn = false
-                                        scope.launch { snackbarHostState.showSnackbar(msg) }
-                                    },
-                                    scope = scope,
-                                    onAuthCancelled = {
-                                        isSigningIn = false
-                                    }
-                                )
-                            },
+                            onSignInWithGoogle = triggerGoogleSignIn,
                             onSignOut = {
                                 if (!timerState.hardLockActive) {
+                                    viewModel.leaveStudyRoom()
                                     DndShieldController.restoreDnd(context)
                                     viewModel.resetTimer()
                                     signOutUser(credentialManager, scope)
@@ -555,6 +646,46 @@ private fun AuthenticatedSanctuaryApp(
             onSubmitAnswer = viewModel::submitExitChallengeAnswer,
             onCancelConfirmed = { viewModel.dismissExitChallenge() },
             onChallengePassed = { viewModel.completeExitChallengeAndEnd() }
+        )
+    }
+
+    val activeQuizState = breakQuizState.status as? BreakQuizStatus.Active
+    if (timerState.phase == TimerPhase.BREAK && !timerState.hardLockActive && activeQuizState != null) {
+        RecallQuizDialog(
+            subject = breakQuizState.subject,
+            activeState = activeQuizState,
+            onSelectOption = viewModel::selectQuizOption,
+            onNextQuestion = viewModel::advanceQuizQuestion,
+            onDismiss = viewModel::dismissQuizDialog
+        )
+    }
+
+    if (roomState.isModalOpen && !timerState.hardLockActive) {
+        StudyRoomModalDialog(
+            roomState = roomState,
+            isSignedIn = isSignedIn,
+            isSigningIn = isSigningIn,
+            currentUserId = currentUserId,
+            onDismiss = viewModel::closeRoomsModal,
+            onSignInWithGoogle = triggerGoogleSignIn,
+            onCreateRoom = viewModel::createStudyRoom,
+            onJoinRoom = viewModel::joinStudyRoom,
+            onStartRoom = viewModel::startStudyRoom,
+            onLeaveRoom = viewModel::leaveStudyRoom,
+            onEndRoom = viewModel::endStudyRoom,
+            onShareCode = handleShareRoomCode,
+            onCopyCode = handleCopyRoomCode,
+            onClearError = viewModel::clearRoomError
+        )
+    }
+
+    val completedRoom = roomState.activeRoom
+    if (roomState.showResultsDialog && completedRoom != null && !timerState.hardLockActive) {
+        RoomResultsDialog(
+            room = completedRoom,
+            members = roomState.members,
+            currentUserId = currentUserId,
+            onDone = viewModel::dismissRoomResults
         )
     }
 }

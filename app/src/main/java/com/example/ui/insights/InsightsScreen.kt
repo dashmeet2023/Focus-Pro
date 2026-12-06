@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Shield
@@ -48,6 +49,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.QuizResult
 import com.example.data.StudySession
 import com.example.data.UiState
 import com.example.data.UserProfile
@@ -63,9 +65,16 @@ private data class DayFocusPoint(
     val isToday: Boolean
 )
 
+private data class SubjectQuizAverage(
+    val subject: String,
+    val averageScore: Double,
+    val quizCount: Int
+)
+
 @Composable
 fun InsightsScreen(
     sessionsState: UiState<List<StudySession>>,
+    quizResultsState: UiState<List<QuizResult>>,
     profile: UserProfile,
     onDeleteSession: (StudySession) -> Unit
 ) {
@@ -97,8 +106,12 @@ fun InsightsScreen(
             }
             is UiState.Success -> {
                 val sessions = sessionsState.data
+                val quizResults = (quizResultsState as? UiState.Success)?.data.orEmpty()
                 val analytics = remember(sessions, profile.dailyGoalMinutes) {
                     computeAnalytics(sessions)
+                }
+                val quizAverages = remember(quizResults) {
+                    computeLast30DayQuizAverages(quizResults)
                 }
 
                 LazyColumn(
@@ -195,6 +208,11 @@ fun InsightsScreen(
                     }
 
                     if (sessions.isEmpty()) {
+                        if (quizAverages.isNotEmpty()) {
+                            item {
+                                QuizAveragesCard(averages = quizAverages)
+                            }
+                        }
                         item {
                             Column(
                                 modifier = Modifier
@@ -233,6 +251,13 @@ fun InsightsScreen(
                         if (analytics.bySubject.isNotEmpty()) {
                             item {
                                 SubjectBreakdownCard(bySubject = analytics.bySubject)
+                            }
+                        }
+
+                        // Recall Quiz Averages (Last 30 Days)
+                        if (quizAverages.isNotEmpty()) {
+                            item {
+                                QuizAveragesCard(averages = quizAverages)
                             }
                         }
 
@@ -426,6 +451,71 @@ private fun SubjectBreakdownCard(bySubject: List<Pair<String, Int>>) {
 }
 
 @Composable
+private fun QuizAveragesCard(averages: List<SubjectQuizAverage>) {
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(22.dp))
+            .testTag("insights_quiz_averages_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.size(20.dp)
+                )
+                Text(
+                    text = stringResource(R.string.insights_quiz_averages_title),
+                    style = MaterialTheme.typography.titleMedium
+                )
+            }
+            averages.forEach { item ->
+                val quizWord = if (item.quizCount == 1) "quiz" else "quizzes"
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(item.subject, style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = stringResource(
+                                R.string.insights_quiz_avg_score,
+                                item.averageScore,
+                                item.quizCount,
+                                quizWord
+                            ),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                    LinearProgressIndicator(
+                        progress = { (item.averageScore.toFloat() / 5f).coerceIn(0.04f, 1f) },
+                        color = MaterialTheme.colorScheme.secondary,
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                        strokeCap = StrokeCap.Round,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(7.dp)
+                            .clip(RoundedCornerShape(50))
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun SessionHistoryCard(
     session: StudySession,
     onDelete: () -> Unit
@@ -598,6 +688,30 @@ private fun computeAnalytics(sessions: List<StudySession>): StudyAnalytics {
         last7Days = last7,
         bySubject = sortedSubjects
     )
+}
+
+private fun computeLast30DayQuizAverages(results: List<QuizResult>): List<SubjectQuizAverage> {
+    val cutoffMs = System.currentTimeMillis() - (30L * 24L * 60L * 60L * 1000L)
+    val recent = results.filter { result ->
+        val tsMs = (result.createdAt ?: Timestamp.now()).toDate().time
+        tsMs >= cutoffMs
+    }
+    if (recent.isEmpty()) return emptyList()
+
+    return recent
+        .groupBy { it.subject.trim().ifEmpty { "General Study" } }
+        .map { (subject, list) ->
+            val avg = list.map { it.score.coerceIn(0L, 5L).toDouble() }.average()
+            SubjectQuizAverage(
+                subject = subject,
+                averageScore = avg,
+                quizCount = list.size
+            )
+        }
+        .sortedWith(
+            compareByDescending<SubjectQuizAverage> { it.averageScore }
+                .thenByDescending { it.quizCount }
+        )
 }
 
 private fun formatMinutesShort(minutes: Int): String {

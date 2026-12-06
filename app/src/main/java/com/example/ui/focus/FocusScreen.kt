@@ -37,10 +37,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DoNotDisturbOn
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
@@ -54,6 +56,7 @@ import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -73,6 +76,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -83,22 +87,35 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.DefaultStudySubjects
 import com.example.data.FocusMode
+import com.example.data.RoomStatus
 import com.example.data.SoundscapeType
 import com.example.data.StudyTask
 import com.example.data.UserProfile
+import com.example.lock.AllowedAppsProvider
+import com.example.lock.InstalledAppInfo
+import com.example.ui.BreakQuizStatus
+import com.example.ui.BreakQuizUiState
+import com.example.ui.StudyRoomUiState
 import com.example.ui.TimerPhase
 import com.example.ui.TimerStatus
 import com.example.ui.TimerUiState
+import com.example.ui.rooms.LiveRoomSessionPanel
+import com.example.ui.rooms.StudyWithFriendsEntryCard
+import com.example.ui.shield.AppIconBadge
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -107,6 +124,9 @@ import kotlin.math.sin
 @Composable
 fun FocusScreen(
     timerState: TimerUiState,
+    breakQuizState: BreakQuizUiState,
+    roomState: StudyRoomUiState,
+    currentUserId: String,
     profile: UserProfile,
     activeTasks: List<StudyTask>,
     hasDndPermission: Boolean,
@@ -125,8 +145,15 @@ fun FocusScreen(
     onParkThought: (String) -> Unit,
     onDismissReturnNudge: () -> Unit,
     onOpenDndSettings: () -> Unit,
-    onCompletePinnedTask: (StudyTask) -> Unit
+    onCompletePinnedTask: (StudyTask) -> Unit,
+    onLaunchAllowedApp: (String) -> Unit,
+    onBreakQuizInputChange: (String) -> Unit,
+    onGenerateBreakQuiz: () -> Unit,
+    onOpenRooms: () -> Unit,
+    onShareRoomCode: (code: String, focusMinutes: Int) -> Unit,
+    onLeaveRoom: () -> Unit
 ) {
+    val context = LocalContext.current
     var showParkDialog by remember { mutableStateOf(false) }
     var showSoundSheet by remember { mutableStateOf(false) }
     var showTaskSheet by remember { mutableStateOf(false) }
@@ -136,6 +163,24 @@ fun FocusScreen(
     val isStudyPhase = timerState.phase == TimerPhase.STUDY
     val pinnedTask = remember(activeTasks, timerState.pinnedTaskId) {
         activeTasks.firstOrNull { it.id == timerState.pinnedTaskId }
+    }
+
+    val showAllowedAppsRow = timerState.hardLockActive &&
+        timerState.hardLockUseGuardService &&
+        timerState.lockedAllowedPackages.isNotEmpty()
+
+    val resolvedAllowedApps by produceState<List<InstalledAppInfo>>(
+        initialValue = emptyList(),
+        key1 = showAllowedAppsRow,
+        key2 = timerState.lockedAllowedPackages
+    ) {
+        value = if (showAllowedAppsRow) {
+            withContext(Dispatchers.IO) {
+                AllowedAppsProvider.resolveAllowedApps(context, timerState.lockedAllowedPackages)
+            }
+        } else {
+            emptyList()
+        }
     }
 
     Box(
@@ -447,6 +492,116 @@ fun FocusScreen(
                                 imageVector = Icons.Rounded.Refresh,
                                 contentDescription = stringResource(R.string.focus_reset)
                             )
+                        }
+                    }
+                }
+            }
+
+            // Group Study Rooms: "Study with friends" entry / waiting lobby banner when idle
+            AnimatedVisibility(
+                visible = timerState.status == TimerStatus.IDLE && isStudyPhase && !roomState.isRoomRunning,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                StudyWithFriendsEntryCard(
+                    roomState = roomState,
+                    onOpenRooms = onOpenRooms
+                )
+            }
+
+            // Live Group Study Panel (shown during active synced group session, even while locked)
+            val activeRunningRoom = roomState.activeRoom?.takeIf { it.statusEnum() == RoomStatus.RUNNING }
+            AnimatedVisibility(
+                visible = activeRunningRoom != null,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                if (activeRunningRoom != null) {
+                    LiveRoomSessionPanel(
+                        room = activeRunningRoom,
+                        members = roomState.members,
+                        currentUserId = currentUserId,
+                        clockNowMillis = roomState.clockNowMillis,
+                        connectionWarning = roomState.connectionWarning,
+                        canLeavePanel = !timerState.hardLockActive && timerState.status != TimerStatus.RUNNING,
+                        showShareButton = !timerState.hardLockActive,
+                        onShareCode = onShareRoomCode,
+                        onLeaveRoom = onLeaveRoom
+                    )
+                }
+            }
+
+            // Optional AI Recall Quiz Card (shown ONLY during BREAK phase, never during STUDY/locked)
+            AnimatedVisibility(
+                visible = !isStudyPhase && !timerState.hardLockActive,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                BreakRecallQuizCard(
+                    breakQuizState = breakQuizState,
+                    onInputChange = onBreakQuizInputChange,
+                    onGenerate = onGenerateBreakQuiz
+                )
+            }
+
+            // Allowed Apps Quick-Launch Row (shown only while Hard Lock + Guard Service are active)
+            AnimatedVisibility(
+                visible = showAllowedAppsRow && resolvedAllowedApps.isNotEmpty(),
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(20.dp))
+                        .testTag("focus_allowed_apps_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Column {
+                            Text(
+                                text = stringResource(R.string.focus_allowed_apps_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = stringResource(R.string.focus_allowed_apps_hint),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            resolvedAllowedApps.forEach { app ->
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier
+                                        .width(68.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable { onLaunchAllowedApp(app.packageName) }
+                                        .padding(vertical = 6.dp, horizontal = 4.dp)
+                                        .testTag("focus_allowed_app_${app.packageName}")
+                                ) {
+                                    AppIconBadge(app = app, sizeDp = 44)
+                                    Text(
+                                        text = app.label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -850,6 +1005,161 @@ fun FocusScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BreakRecallQuizCard(
+    breakQuizState: BreakQuizUiState,
+    onInputChange: (String) -> Unit,
+    onGenerate: () -> Unit
+) {
+    val isLoading = breakQuizState.status is BreakQuizStatus.Loading
+    val errorMessage = (breakQuizState.status as? BreakQuizStatus.Error)?.message
+
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+        tonalElevation = 1.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f), RoundedCornerShape(22.dp))
+            .testTag("break_recall_quiz_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.quiz_card_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+
+                val completedScore = breakQuizState.lastCompletedScore
+                if (completedScore != null) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.primaryContainer
+                    ) {
+                        Text(
+                            text = stringResource(R.string.quiz_last_score_badge, completedScore, 5),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = stringResource(R.string.quiz_card_subtitle),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            OutlinedTextField(
+                value = breakQuizState.studiedInput,
+                onValueChange = onInputChange,
+                enabled = !isLoading,
+                label = { Text(stringResource(R.string.quiz_input_label)) },
+                placeholder = { Text(stringResource(R.string.quiz_input_placeholder)) },
+                singleLine = false,
+                maxLines = 3,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("break_quiz_topic_input")
+            )
+
+            if (errorMessage != null) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("break_quiz_error_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            if (isLoading) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 6.dp)
+                        .testTag("break_quiz_loading_row"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp),
+                        strokeWidth = 2.5.dp
+                    )
+                    Text(
+                        text = stringResource(R.string.quiz_loading_label),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            } else {
+                Button(
+                    onClick = onGenerate,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("generate_break_quiz_button")
+                ) {
+                    Icon(
+                        imageVector = if (errorMessage != null) Icons.Rounded.Refresh else Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(
+                            if (errorMessage != null) R.string.quiz_retry_button else R.string.quiz_generate_button
+                        ),
+                        style = MaterialTheme.typography.titleSmall
+                    )
                 }
             }
         }

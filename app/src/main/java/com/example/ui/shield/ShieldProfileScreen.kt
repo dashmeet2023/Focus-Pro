@@ -2,6 +2,7 @@ package com.example.ui.shield
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,8 +21,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DoNotDisturbOn
 import androidx.compose.material.icons.rounded.Lightbulb
@@ -41,10 +44,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -53,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.SoundscapeType
 import com.example.data.UserProfile
+import com.example.lock.AllowedAppsProvider
 
 @Composable
 fun ShieldProfileScreen(
@@ -63,9 +69,11 @@ fun ShieldProfileScreen(
     userEmail: String?,
     profile: UserProfile,
     hasDndPermission: Boolean,
+    allowedApps: Set<String>,
     onOpenDndSettings: () -> Unit,
     onUpdateAutoDnd: (Boolean) -> Unit,
     onUpdateStrictLock: (Boolean) -> Unit,
+    onUpdateAllowedApps: (Set<String>) -> Unit,
     onUpdateKeepScreenOn: (Boolean) -> Unit,
     onUpdateDailyGoal: (Int) -> Unit,
     onUpdateDefaultSoundscape: (SoundscapeType) -> Unit,
@@ -75,6 +83,7 @@ fun ShieldProfileScreen(
     var goalSliderValue by remember(profile.dailyGoalMinutes) {
         mutableFloatStateOf(profile.dailyGoalMinutes.toFloat().coerceIn(30f, 360f))
     }
+    var showAllowedAppsPicker by remember { mutableStateOf(false) }
 
     Box(
         modifier = Modifier.fillMaxSize(),
@@ -289,6 +298,57 @@ fun ShieldProfileScreen(
                         modifier = Modifier.padding(vertical = 12.dp),
                         color = MaterialTheme.colorScheme.outlineVariant
                     )
+                    val allowedAppsSummary = if (allowedApps.isEmpty()) {
+                        stringResource(R.string.shield_allowed_apps_none, AllowedAppsProvider.MAX_ALLOWED_APPS)
+                    } else {
+                        stringResource(
+                            R.string.shield_allowed_apps_count,
+                            allowedApps.size,
+                            AllowedAppsProvider.MAX_ALLOWED_APPS
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .alpha(if (isHardLocked) 0.5f else 1f)
+                            .clickable(enabled = !isHardLocked) { showAllowedAppsPicker = true }
+                            .padding(vertical = 4.dp)
+                            .testTag("allowed_apps_settings_row"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Apps,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.shield_allowed_apps_title),
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                text = if (isHardLocked) {
+                                    "$allowedAppsSummary (${stringResource(R.string.shield_strict_lock_frozen)})"
+                                } else {
+                                    allowedAppsSummary
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    HorizontalDivider(
+                        modifier = Modifier.padding(vertical = 12.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
                     ShieldToggleRow(
                         icon = Icons.Rounded.PhoneAndroid,
                         title = stringResource(R.string.shield_keep_awake_title),
@@ -390,6 +450,14 @@ fun ShieldProfileScreen(
 
             Spacer(Modifier.height(12.dp))
         }
+    }
+
+    if (showAllowedAppsPicker && !isHardLocked) {
+        AllowedAppsPickerSheet(
+            selectedPackages = allowedApps,
+            onSelectionChanged = onUpdateAllowedApps,
+            onDismiss = { showAllowedAppsPicker = false }
+        )
     }
 }
 

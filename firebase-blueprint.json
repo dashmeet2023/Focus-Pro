@@ -210,6 +210,126 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "QuizResult": {
+      "title": "QuizResult",
+      "description": "An immutable record of an AI Recall Quiz completed during a study break.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the quiz taker."
+        },
+        "subject": {
+          "type": "string",
+          "description": "Academic subject quizzed (1 to 50 characters)."
+        },
+        "score": {
+          "type": "integer",
+          "description": "Number of questions answered correctly (0 to 5)."
+        },
+        "total": {
+          "type": "integer",
+          "description": "Total number of questions in the quiz (always 5)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Quiz completion server timestamp (submitted via FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "userId",
+        "subject",
+        "score",
+        "total",
+        "createdAt"
+      ]
+    },
+    "StudyRoom": {
+      "title": "StudyRoom",
+      "description": "A synchronized group study room identified by a 6-character alphanumeric code.",
+      "type": "object",
+      "properties": {
+        "hostId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the room host."
+        },
+        "hostName": {
+          "type": "string",
+          "description": "Display name of the room host (1 to 80 characters)."
+        },
+        "focusMinutes": {
+          "type": "integer",
+          "description": "Planned synchronized study duration in minutes (5 to 180)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["WAITING", "RUNNING", "ENDED"],
+          "description": "Current lifecycle state of the study room."
+        },
+        "startAt": {
+          "type": ["string", "null"],
+          "format": "date-time",
+          "description": "Server timestamp when the host started the session, or null while WAITING."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Room creation server timestamp."
+        },
+        "memberUids": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "List of member Firebase Auth UIDs currently in the room (max 20)."
+        }
+      },
+      "required": [
+        "hostId",
+        "hostName",
+        "focusMinutes",
+        "status",
+        "startAt",
+        "createdAt",
+        "memberUids"
+      ]
+    },
+    "RoomMember": {
+      "title": "RoomMember",
+      "description": "A participant in a group study room tracking live focus state and heartbeat.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the member (matches document ID)."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name shown in the room lobby and live panel (1 to 80 characters)."
+        },
+        "state": {
+          "type": "string",
+          "enum": ["WAITING", "FOCUSING", "QUIT", "DONE"],
+          "description": "Live study status of this member."
+        },
+        "lastSeen": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last heartbeat server timestamp updated every 30 seconds."
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the member joined the room."
+        }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "state",
+        "lastSeen",
+        "joinedAt"
+      ]
     }
   },
   "firestore": {
@@ -228,6 +348,18 @@
     "/users/{userId}/parking_lot/{noteId}": {
       "schema": { "$ref": "#/entities/ParkedThought" },
       "description": "User-scoped distraction parking lot notes captured during deep study sessions."
+    },
+    "/users/{userId}/quizResults/{resultId}": {
+      "schema": { "$ref": "#/entities/QuizResult" },
+      "description": "User-scoped immutable log of AI Recall Quiz scores completed during breaks."
+    },
+    "/rooms/{code}": {
+      "schema": { "$ref": "#/entities/StudyRoom" },
+      "description": "Group study room metadata keyed by a random 6-character code."
+    },
+    "/rooms/{code}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/RoomMember" },
+      "description": "Live member state and heartbeat subcollection for a group study room (max 20 members)."
     }
   }
 }

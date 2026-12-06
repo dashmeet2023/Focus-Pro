@@ -8,12 +8,23 @@ import com.example.data.DefaultStudySubjects
 import com.example.data.FocusMode
 import com.example.data.ParkedThought
 import com.example.data.QuietDeskDataSource
+import com.example.data.QuizGenerator
+import com.example.data.QuizQuestion
+import com.example.data.QuizResult
+import com.example.data.RoomCodeGenerator
+import com.example.data.RoomMember
+import com.example.data.RoomMemberState
+import com.example.data.RoomStatus
 import com.example.data.SoundscapeType
+import com.example.data.StudyRoom
+import com.example.data.StudyRoomErrorCode
+import com.example.data.StudyRoomException
 import com.example.data.StudySession
 import com.example.data.StudyTask
 import com.example.data.TaskPriority
 import com.example.data.UiState
 import com.example.data.UserProfile
+import com.example.lock.AllowedAppsProvider
 import com.example.lock.ExitChallengeEngine
 import com.example.lock.ExitChallengeState
 import com.example.lock.FocusLockSnapshot
@@ -60,6 +71,7 @@ data class TimerUiState(
     val hardLockActive: Boolean = false,
     val hardLockUseGuardService: Boolean = false,
     val lockedStrictSnapshot: Boolean = false,
+    val lockedAllowedPackages: Set<String> = emptySet(),
     val showExitChallenge: Boolean = false
 ) {
     val progress: Float
@@ -83,18 +95,63 @@ sealed interface ShieldSideEffect {
     data class EngageLock(val useGuardService: Boolean) : ShieldSideEffect
     data object ReleaseLock : ShieldSideEffect
     data object SessionCompletedFeedback : ShieldSideEffect
+    data object StartSyncedRoomTimer : ShieldSideEffect
     data class ShowMessage(val message: String) : ShieldSideEffect
 }
+
+data class StudyRoomUiState(
+    val activeRoom: StudyRoom? = null,
+    val members: List<RoomMember> = emptyList(),
+    val isModalOpen: Boolean = false,
+    val isLoading: Boolean = false,
+    val errorCode: StudyRoomErrorCode? = null,
+    val connectionWarning: Boolean = false,
+    val showResultsDialog: Boolean = false,
+    val clockNowMillis: Long = System.currentTimeMillis()
+) {
+    val isInRoom: Boolean get() = activeRoom != null
+    val isRoomRunning: Boolean get() = activeRoom?.statusEnum() == RoomStatus.RUNNING
+}
+
+sealed interface BreakQuizStatus {
+    data object Idle : BreakQuizStatus
+    data object Loading : BreakQuizStatus
+    data class Error(val message: String) : BreakQuizStatus
+    data class Active(
+        val questions: List<QuizQuestion>,
+        val currentIndex: Int = 0,
+        val selectedOptionIndex: Int? = null,
+        val correctCount: Int = 0,
+        val finished: Boolean = false
+    ) : BreakQuizStatus
+}
+
+data class BreakQuizUiState(
+    val subject: String = DefaultStudySubjects.first(),
+    val taskTitle: String? = null,
+    val studiedInput: String = "",
+    val status: BreakQuizStatus = BreakQuizStatus.Idle,
+    val lastCompletedScore: Int? = null
+)
 
 class QuietDeskViewModel(
     private val repository: QuietDeskDataSource,
     private val currentUserId: String,
     initialDisplayName: String,
-    private val lockStore: FocusLockStore? = null
+    private val lockStore: FocusLockStore? = null,
+    private val quizGenerator: QuizGenerator = QuizGenerator()
 ) : ViewModel() {
 
     private val audioEngine = FocusAudioEngine()
     private var timerJob: Job? = null
+    private var quizJob: Job? = null
+    private var roomObserveJob: Job? = null
+    private var roomMembersObserveJob: Job? = null
+    private var roomHeartbeatJob: Job? = null
+    private var roomClockJob: Job? = null
+    private var syncedTimerStartedForRoomCode: String? = null
+    private var ownOutcomeReportedForRoomCode: String? = null
+    private var hasAutoEndedRoomCode: String? = null
     private var hasAppliedInitialProfileSoundscape = false
 
     // Deadline-based monotonic timer tracking (SystemClock.elapsedRealtime)
@@ -107,6 +164,17 @@ class QuietDeskViewModel(
 
     private val _exitChallengeState = MutableStateFlow<ExitChallengeState?>(null)
     val exitChallengeState: StateFlow<ExitChallengeState?> = _exitChallengeState.asStateFlow()
+
+    private val _configuredAllowedApps = MutableStateFlow(
+        lockStore?.readConfiguredAllowedApps().orEmpty()
+    )
+    val configuredAllowedApps: StateFlow<Set<String>> = _configuredAllowedApps.asStateFlow()
+
+    private val _breakQuizState = MutableStateFlow(BreakQuizUiState())
+    val breakQuizState: StateFlow<BreakQuizUiState> = _breakQuizState.asStateFlow()
+
+    private val _roomState = MutableStateFlow(StudyRoomUiState())
+    val roomState: StateFlow<StudyRoomUiState> = _roomState.asStateFlow()
 
     private val _effects = Channel<ShieldSideEffect>(Channel.BUFFERED)
     val effects: Flow<ShieldSideEffect> = _effects.receiveAsFlow()
@@ -178,6 +246,19 @@ class QuietDeskViewModel(
             initialValue = UiState.Loading
         )
 
+    val quizResultsState: StateFlow<UiState<List<QuizResult>>> = repository.observeQuizResults(currentUserId)
+        .map<List<QuizResult>, UiState<List<QuizResult>>> { UiState.Success(it) }
+        .catch { error ->
+            val firestoreError = unwrapFirestoreErrorOrThrow(error)
+            Log.w(TAG, "Error observing quiz results", firestoreError)
+            emit(UiState.Error(firestoreError.message ?: "Failed to load quiz results"))
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = UiState.Loading
+        )
+
     init {
         viewModelScope.launch {
             repository.ensureProfileExists(currentUserId, initialDisplayName)
@@ -198,7 +279,7 @@ class QuietDeskViewModel(
         val elapsedSec = (totalSec - remainingSec).coerceAtLeast(0)
         val restoredMode = FocusMode.fromRaw(snapshot.modeName)
         val customMins = if (restoredMode == FocusMode.CUSTOM) {
-            (totalSec / 60).coerceIn(5, 120)
+            (totalSec / 60).coerceIn(RoomCodeGenerator.MIN_FOCUS_MINUTES, RoomCodeGenerator.MAX_FOCUS_MINUTES)
         } else {
             _timerState.value.customFocusMinutes
         }
@@ -220,12 +301,19 @@ class QuietDeskViewModel(
                 hardLockActive = true,
                 hardLockUseGuardService = snapshot.useGuardService,
                 lockedStrictSnapshot = true,
+                lockedAllowedPackages = snapshot.allowedPackages,
                 showExitChallenge = false
             )
         }
 
         startCountdownLoop(remainingMs)
         _effects.trySend(ShieldSideEffect.EngageLock(snapshot.useGuardService))
+
+        val restoredRoomCode = snapshot.activeRoomCode
+        if (!restoredRoomCode.isNullOrBlank() && RoomCodeGenerator.isValidCode(restoredRoomCode)) {
+            syncedTimerStartedForRoomCode = restoredRoomCode
+            attachRoomListeners(restoredRoomCode)
+        }
     }
 
     private fun unwrapFirestoreErrorOrThrow(error: Throwable): Throwable {
@@ -312,11 +400,19 @@ class QuietDeskViewModel(
         val isStudy = current.phase == TimerPhase.STUDY
         val startingFreshStudy = isStudy && current.status == TimerStatus.IDLE
 
-        // Snapshot strictFocusEnabled at session start so mid-session toggles cannot bypass lock
+        // Snapshot strictFocusEnabled & allowed apps at session start so mid-session changes do nothing
         val engageHardLock = startingFreshStudy && profile.strictFocusEnabled
         val nextHardLockActive = if (startingFreshStudy) engageHardLock else current.hardLockActive
         val nextStrictSnapshot = if (startingFreshStudy) profile.strictFocusEnabled else current.lockedStrictSnapshot
         val nextUseGuard = if (startingFreshStudy) useGuardServiceForHardLock else current.hardLockUseGuardService
+        val allowedSnapshot = if (engageHardLock) {
+            _configuredAllowedApps.value
+                .take(AllowedAppsProvider.MAX_ALLOWED_APPS)
+                .toSet()
+        } else {
+            emptySet()
+        }
+        val nextAllowedPackages = if (startingFreshStudy) allowedSnapshot else current.lockedAllowedPackages
 
         if (startingFreshStudy) {
             accumulatedStudyElapsedMs = 0L
@@ -336,7 +432,10 @@ class QuietDeskViewModel(
                     pinnedTaskId = current.pinnedTaskId,
                     pinnedTaskTitle = current.pinnedTaskTitle,
                     pinningAcceptedOnce = false,
-                    useGuardService = useGuardServiceForHardLock
+                    useGuardService = useGuardServiceForHardLock,
+                    allowedPackages = allowedSnapshot,
+                    temporarilyUnpinnedForAllowedApp = false,
+                    activeRoomCode = _roomState.value.activeRoom?.code
                 )
             )
         }
@@ -347,7 +446,8 @@ class QuietDeskViewModel(
                 showReturnNudge = false,
                 hardLockActive = nextHardLockActive,
                 hardLockUseGuardService = nextUseGuard,
-                lockedStrictSnapshot = nextStrictSnapshot
+                lockedStrictSnapshot = nextStrictSnapshot,
+                lockedAllowedPackages = nextAllowedPackages
             )
         }
 
@@ -442,6 +542,8 @@ class QuietDeskViewModel(
 
         accumulatedStudyElapsedMs = 0L
         _exitChallengeState.value = null
+        quizJob?.cancel()
+        _breakQuizState.value = BreakQuizUiState()
         val current = _timerState.value
         val studySeconds = current.plannedFocusMinutes * 60
         _timerState.update {
@@ -457,6 +559,7 @@ class QuietDeskViewModel(
                 hardLockActive = false,
                 hardLockUseGuardService = false,
                 lockedStrictSnapshot = false,
+                lockedAllowedPackages = emptySet(),
                 showExitChallenge = false
             )
         }
@@ -504,6 +607,7 @@ class QuietDeskViewModel(
         lockStore?.clear()
         _effects.trySend(ShieldSideEffect.ReleaseLock)
         _timerState.update { it.copy(showExitChallenge = false) }
+        reportActiveRoomOutcomeIfNeeded(RoomMemberState.QUIT)
         finishEarlyAndLog(bypassLockCheck = true, customMessage = "Exit challenge completed — focus lock released.")
     }
 
@@ -518,6 +622,10 @@ class QuietDeskViewModel(
             }
             _timerState.update { it.copy(showExitChallenge = true) }
             return
+        }
+
+        if (current.phase == TimerPhase.STUDY) {
+            reportActiveRoomOutcomeIfNeeded(RoomMemberState.QUIT)
         }
 
         timerJob?.cancel()
@@ -593,7 +701,14 @@ class QuietDeskViewModel(
         _exitChallengeState.value = null
 
         if (current.phase == TimerPhase.STUDY) {
-            val loggedMinutes = current.plannedFocusMinutes
+            val activeRoom = _roomState.value.activeRoom
+            reportActiveRoomOutcomeIfNeeded(RoomMemberState.DONE)
+            val loggedMinutes = if (activeRoom != null && current.elapsedStudySeconds >= 60) {
+                (current.elapsedStudySeconds / 60.0).roundToInt()
+                    .coerceIn(1, current.plannedFocusMinutes)
+            } else {
+                current.plannedFocusMinutes
+            }
             logCompletedSession(
                 state = current,
                 actualMinutes = loggedMinutes,
@@ -605,6 +720,19 @@ class QuietDeskViewModel(
             } else {
                 current.mode.breakMinutes
             }
+            val prefill = if (!current.pinnedTaskTitle.isNullOrBlank()) {
+                "${current.selectedSubject} — ${current.pinnedTaskTitle}"
+            } else {
+                current.selectedSubject
+            }
+            quizJob?.cancel()
+            _breakQuizState.value = BreakQuizUiState(
+                subject = current.selectedSubject,
+                taskTitle = current.pinnedTaskTitle,
+                studiedInput = prefill,
+                status = BreakQuizStatus.Idle,
+                lastCompletedScore = null
+            )
             _timerState.update {
                 it.copy(
                     phase = TimerPhase.BREAK,
@@ -618,6 +746,7 @@ class QuietDeskViewModel(
                     hardLockActive = false,
                     hardLockUseGuardService = false,
                     lockedStrictSnapshot = false,
+                    lockedAllowedPackages = emptySet(),
                     showExitChallenge = false
                 )
             }
@@ -626,6 +755,8 @@ class QuietDeskViewModel(
             )
         } else {
             val studyMinutes = current.plannedFocusMinutes
+            quizJob?.cancel()
+            _breakQuizState.value = BreakQuizUiState()
             _timerState.update {
                 it.copy(
                     phase = TimerPhase.STUDY,
@@ -637,10 +768,135 @@ class QuietDeskViewModel(
                     hardLockActive = false,
                     hardLockUseGuardService = false,
                     lockedStrictSnapshot = false,
+                    lockedAllowedPackages = emptySet(),
                     showExitChallenge = false
                 )
             }
             _effects.trySend(ShieldSideEffect.ShowMessage("Break finished — ready for your next focus block."))
+        }
+    }
+
+    // --- AI RECALL QUIZ (BREAK PHASE) ---
+
+    fun updateBreakQuizInput(text: String) {
+        if (_timerState.value.phase != TimerPhase.BREAK || _timerState.value.hardLockActive) return
+        _breakQuizState.update { it.copy(studiedInput = text.take(240)) }
+    }
+
+    fun generateBreakQuiz() {
+        val timer = _timerState.value
+        if (timer.phase != TimerPhase.BREAK || timer.hardLockActive) return
+        val currentQuiz = _breakQuizState.value
+        if (currentQuiz.status is BreakQuizStatus.Loading) return
+
+        val subject = currentQuiz.subject.ifBlank { timer.selectedSubject }
+        val notes = currentQuiz.studiedInput.trim().ifEmpty { subject }
+
+        quizJob?.cancel()
+        _breakQuizState.update { it.copy(status = BreakQuizStatus.Loading) }
+
+        quizJob = viewModelScope.launch {
+            try {
+                val result = quizGenerator.generateQuiz(
+                    subject = subject,
+                    taskTitle = currentQuiz.taskTitle,
+                    studiedNotes = notes
+                )
+                if (_timerState.value.phase != TimerPhase.BREAK || _timerState.value.hardLockActive) {
+                    return@launch
+                }
+                result.fold(
+                    onSuccess = { questions ->
+                        _breakQuizState.update {
+                            it.copy(status = BreakQuizStatus.Active(questions = questions))
+                        }
+                    },
+                    onFailure = { err ->
+                        _breakQuizState.update {
+                            it.copy(
+                                status = BreakQuizStatus.Error(
+                                    err.message ?: "Could not generate recall quiz. Please try again."
+                                )
+                            )
+                        }
+                    }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Unexpected error during break quiz generation", e)
+                _breakQuizState.update {
+                    it.copy(
+                        status = BreakQuizStatus.Error(
+                            e.localizedMessage ?: "Could not generate recall quiz. Please try again."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectQuizOption(optionIndex: Int) {
+        _breakQuizState.update { quiz ->
+            val active = quiz.status as? BreakQuizStatus.Active ?: return@update quiz
+            if (active.finished || active.selectedOptionIndex != null) return@update quiz
+            val question = active.questions.getOrNull(active.currentIndex) ?: return@update quiz
+            if (optionIndex !in question.options.indices) return@update quiz
+
+            val isCorrect = optionIndex == question.correctIndex
+            quiz.copy(
+                status = active.copy(
+                    selectedOptionIndex = optionIndex,
+                    correctCount = active.correctCount + if (isCorrect) 1 else 0
+                )
+            )
+        }
+    }
+
+    fun advanceQuizQuestion() {
+        var scoreToSave: Pair<String, Int>? = null
+        _breakQuizState.update { quiz ->
+            val active = quiz.status as? BreakQuizStatus.Active ?: return@update quiz
+            if (active.finished || active.selectedOptionIndex == null) return@update quiz
+
+            val nextIndex = active.currentIndex + 1
+            if (nextIndex < active.questions.size) {
+                quiz.copy(
+                    status = active.copy(
+                        currentIndex = nextIndex,
+                        selectedOptionIndex = null
+                    )
+                )
+            } else {
+                scoreToSave = quiz.subject to active.correctCount
+                quiz.copy(
+                    status = active.copy(finished = true),
+                    lastCompletedScore = active.correctCount
+                )
+            }
+        }
+
+        val completed = scoreToSave ?: return
+        viewModelScope.launch {
+            val saveRes = repository.saveQuizResult(
+                userId = currentUserId,
+                subject = completed.first,
+                score = completed.second,
+                total = QuizGenerator.REQUIRED_QUESTION_COUNT
+            )
+            if (saveRes.isFailure) {
+                _effects.trySend(ShieldSideEffect.ShowMessage("Quiz finished (${completed.second}/5), but could not sync score."))
+            }
+        }
+    }
+
+    fun dismissQuizDialog() {
+        _breakQuizState.update { quiz ->
+            if (quiz.status is BreakQuizStatus.Active) {
+                quiz.copy(status = BreakQuizStatus.Idle)
+            } else {
+                quiz
+            }
         }
     }
 
@@ -781,6 +1037,13 @@ class QuietDeskViewModel(
         }
     }
 
+    fun updateConfiguredAllowedApps(packages: Set<String>) {
+        if (_timerState.value.hardLockActive) return
+        val bounded = packages.take(AllowedAppsProvider.MAX_ALLOWED_APPS).toSet()
+        lockStore?.saveConfiguredAllowedApps(bounded)
+        _configuredAllowedApps.value = bounded
+    }
+
     fun updatePreferences(
         dailyGoalMinutes: Int? = null,
         autoDndEnabled: Boolean? = null,
@@ -819,14 +1082,397 @@ class QuietDeskViewModel(
         }
     }
 
+    // --- GROUP STUDY ROOMS ---
+
+    fun openRoomsModal() {
+        _roomState.update { it.copy(isModalOpen = true, errorCode = null) }
+    }
+
+    fun closeRoomsModal() {
+        _roomState.update { it.copy(isModalOpen = false, errorCode = null) }
+    }
+
+    fun clearRoomError() {
+        _roomState.update { it.copy(errorCode = null) }
+    }
+
+    fun createStudyRoom(focusMinutes: Int) {
+        if (_roomState.value.isLoading) return
+        if (_timerState.value.status != TimerStatus.IDLE) return
+
+        val displayName = currentProfileOrDefault().displayName.ifBlank { "Scholar" }
+        _roomState.update { it.copy(isLoading = true, errorCode = null) }
+
+        viewModelScope.launch {
+            val result = repository.createStudyRoom(
+                userId = currentUserId,
+                displayName = displayName,
+                focusMinutes = focusMinutes
+            )
+            result.fold(
+                onSuccess = { room ->
+                    syncedTimerStartedForRoomCode = null
+                    ownOutcomeReportedForRoomCode = null
+                    hasAutoEndedRoomCode = null
+                    _roomState.update {
+                        it.copy(
+                            activeRoom = room,
+                            members = emptyList(),
+                            isLoading = false,
+                            isModalOpen = true,
+                            errorCode = null,
+                            connectionWarning = false,
+                            showResultsDialog = false,
+                            clockNowMillis = System.currentTimeMillis()
+                        )
+                    }
+                    attachRoomListeners(room.code)
+                },
+                onFailure = { error ->
+                    val code = (error as? StudyRoomException)?.errorCode ?: StudyRoomErrorCode.UNKNOWN
+                    _roomState.update { it.copy(isLoading = false, errorCode = code) }
+                }
+            )
+        }
+    }
+
+    fun joinStudyRoom(rawCode: String) {
+        if (_roomState.value.isLoading) return
+        if (_timerState.value.status != TimerStatus.IDLE) return
+
+        val displayName = currentProfileOrDefault().displayName.ifBlank { "Scholar" }
+        _roomState.update { it.copy(isLoading = true, errorCode = null) }
+
+        viewModelScope.launch {
+            val result = repository.joinStudyRoom(
+                userId = currentUserId,
+                displayName = displayName,
+                rawCode = rawCode
+            )
+            result.fold(
+                onSuccess = { room ->
+                    syncedTimerStartedForRoomCode = null
+                    ownOutcomeReportedForRoomCode = null
+                    hasAutoEndedRoomCode = null
+                    val openLobby = room.statusEnum() == RoomStatus.WAITING
+                    _roomState.update {
+                        it.copy(
+                            activeRoom = room,
+                            members = emptyList(),
+                            isLoading = false,
+                            isModalOpen = openLobby,
+                            errorCode = null,
+                            connectionWarning = false,
+                            showResultsDialog = false,
+                            clockNowMillis = System.currentTimeMillis()
+                        )
+                    }
+                    attachRoomListeners(room.code)
+                    if (room.statusEnum() == RoomStatus.RUNNING) {
+                        handleRoomRunningTransition(room)
+                    }
+                },
+                onFailure = { error ->
+                    val code = (error as? StudyRoomException)?.errorCode ?: StudyRoomErrorCode.UNKNOWN
+                    _roomState.update { it.copy(isLoading = false, errorCode = code) }
+                }
+            )
+        }
+    }
+
+    fun startStudyRoom() {
+        val room = _roomState.value.activeRoom ?: return
+        if (room.hostId != currentUserId || room.statusEnum() != RoomStatus.WAITING) return
+        if (_roomState.value.isLoading) return
+
+        _roomState.update { it.copy(isLoading = true, errorCode = null) }
+        viewModelScope.launch {
+            val result = repository.startStudyRoom(currentUserId, room.code)
+            result.fold(
+                onSuccess = {
+                    _roomState.update { it.copy(isLoading = false, errorCode = null) }
+                },
+                onFailure = { error ->
+                    val code = (error as? StudyRoomException)?.errorCode ?: StudyRoomErrorCode.UNKNOWN
+                    _roomState.update { it.copy(isLoading = false, errorCode = code) }
+                }
+            )
+        }
+    }
+
+    fun endStudyRoom() {
+        val room = _roomState.value.activeRoom ?: return
+        if (room.hostId != currentUserId) return
+
+        _roomState.update { it.copy(isLoading = true, errorCode = null) }
+        viewModelScope.launch {
+            val result = repository.endStudyRoom(currentUserId, room.code)
+            result.fold(
+                onSuccess = {
+                    clearActiveRoomState()
+                },
+                onFailure = { error ->
+                    val code = (error as? StudyRoomException)?.errorCode ?: StudyRoomErrorCode.UNKNOWN
+                    _roomState.update { it.copy(isLoading = false, errorCode = code) }
+                }
+            )
+        }
+    }
+
+    /**
+     * Leaves the active room cleanly.
+     * - While WAITING: removes this member from Firestore WITHOUT ending the room (even if host).
+     * - While RUNNING/ENDED (after finishing or quitting): detaches local listeners while preserving
+     *   the member's DONE/QUIT record for the group results screen.
+     */
+    fun leaveStudyRoom() {
+        val room = _roomState.value.activeRoom ?: run {
+            closeRoomsModal()
+            return
+        }
+        // Never allow bypassing an active Hard Focus Lock via Leave Room
+        if (_timerState.value.hardLockActive) return
+
+        val roomCode = room.code
+        val wasWaiting = room.statusEnum() == RoomStatus.WAITING
+        clearActiveRoomState()
+
+        if (wasWaiting) {
+            viewModelScope.launch {
+                repository.leaveWaitingRoom(currentUserId, roomCode)
+            }
+        }
+    }
+
+    fun dismissRoomResults() {
+        clearActiveRoomState()
+    }
+
+    private fun attachRoomListeners(code: String) {
+        cancelRoomJobs()
+
+        roomObserveJob = viewModelScope.launch {
+            repository.observeStudyRoom(code)
+                .catch { error ->
+                    val firestoreError = unwrapFirestoreErrorOrThrow(error)
+                    Log.w(TAG, "Error observing study room $code", firestoreError)
+                    _roomState.update { it.copy(connectionWarning = true) }
+                }
+                .collect { room ->
+                    if (room == null) {
+                        if (!_timerState.value.hardLockActive) {
+                            clearActiveRoomState()
+                        }
+                        return@collect
+                    }
+                    onRoomSnapshotReceived(room)
+                }
+        }
+
+        roomMembersObserveJob = viewModelScope.launch {
+            repository.observeRoomMembers(code)
+                .catch { error ->
+                    val firestoreError = unwrapFirestoreErrorOrThrow(error)
+                    Log.w(TAG, "Error observing study room members $code", firestoreError)
+                    _roomState.update { it.copy(connectionWarning = true) }
+                }
+                .collect { members ->
+                    _roomState.update {
+                        it.copy(
+                            members = members,
+                            connectionWarning = false,
+                            clockNowMillis = System.currentTimeMillis()
+                        )
+                    }
+                    val room = _roomState.value.activeRoom
+                    if (room != null) {
+                        evaluateRoomCompletion(room, members)
+                    }
+                }
+        }
+
+        roomHeartbeatJob = viewModelScope.launch {
+            while (true) {
+                delay(RoomCodeGenerator.HEARTBEAT_INTERVAL_MS)
+                val room = _roomState.value.activeRoom ?: break
+                val status = room.statusEnum()
+                if (status == RoomStatus.ENDED || ownOutcomeReportedForRoomCode == room.code) {
+                    continue
+                }
+                val res = repository.sendRoomHeartbeat(currentUserId, room.code)
+                _roomState.update { it.copy(connectionWarning = res.isFailure) }
+            }
+        }
+
+        roomClockJob = viewModelScope.launch {
+            while (true) {
+                delay(ROOM_CLOCK_TICK_MS)
+                _roomState.update { it.copy(clockNowMillis = System.currentTimeMillis()) }
+            }
+        }
+    }
+
+    private fun onRoomSnapshotReceived(room: StudyRoom) {
+        _roomState.update {
+            it.copy(
+                activeRoom = room,
+                connectionWarning = false,
+                clockNowMillis = System.currentTimeMillis()
+            )
+        }
+        when (room.statusEnum()) {
+            RoomStatus.RUNNING -> {
+                if (syncedTimerStartedForRoomCode != room.code) {
+                    handleRoomRunningTransition(room)
+                }
+            }
+            RoomStatus.ENDED -> {
+                val members = _roomState.value.members
+                val hadSessionOutcomes = members.any {
+                    it.stateEnum() == RoomMemberState.DONE || it.stateEnum() == RoomMemberState.QUIT
+                }
+                if (hadSessionOutcomes) {
+                    evaluateRoomCompletion(room, members)
+                } else if (syncedTimerStartedForRoomCode != room.code) {
+                    _effects.trySend(ShieldSideEffect.ShowMessage("Study room ${room.code} was ended by the host."))
+                    clearActiveRoomState()
+                }
+            }
+            RoomStatus.WAITING -> Unit
+        }
+    }
+
+    private fun handleRoomRunningTransition(room: StudyRoom) {
+        if (syncedTimerStartedForRoomCode == room.code) return
+        syncedTimerStartedForRoomCode = room.code
+
+        val focusMinutes = room.focusMinutes.toInt().coerceIn(
+            RoomCodeGenerator.MIN_FOCUS_MINUTES,
+            RoomCodeGenerator.MAX_FOCUS_MINUTES
+        )
+        val totalSeconds = focusMinutes * 60
+        val remainingSeconds = RoomCodeGenerator.calculateRemainingSeconds(
+            focusMinutes = focusMinutes,
+            startAtMillis = room.startAt?.toDate()?.time,
+            nowMillis = System.currentTimeMillis()
+        )
+
+        _roomState.update { it.copy(isModalOpen = false, errorCode = null) }
+
+        if (remainingSeconds <= 0) {
+            reportRoomMemberOutcome(room.code, RoomMemberState.DONE)
+            return
+        }
+
+        // Configure fresh STUDY timer with synced remaining duration and launch via existing startOrResumeTimer flow
+        quizJob?.cancel()
+        _breakQuizState.value = BreakQuizUiState()
+        accumulatedStudyElapsedMs = 0L
+        _timerState.update {
+            it.copy(
+                mode = FocusMode.CUSTOM,
+                customFocusMinutes = focusMinutes,
+                phase = TimerPhase.STUDY,
+                status = TimerStatus.IDLE,
+                totalSeconds = totalSeconds,
+                remainingSeconds = remainingSeconds,
+                elapsedStudySeconds = 0,
+                distractionCount = 0,
+                showReturnNudge = false
+            )
+        }
+
+        viewModelScope.launch {
+            val res = repository.updateRoomMemberState(currentUserId, room.code, RoomMemberState.FOCUSING)
+            if (res.isFailure) {
+                _roomState.update { it.copy(connectionWarning = true) }
+            }
+        }
+
+        _effects.trySend(ShieldSideEffect.StartSyncedRoomTimer)
+    }
+
+    private fun reportActiveRoomOutcomeIfNeeded(outcome: RoomMemberState) {
+        val room = _roomState.value.activeRoom ?: return
+        if (room.statusEnum() == RoomStatus.RUNNING && ownOutcomeReportedForRoomCode != room.code) {
+            reportRoomMemberOutcome(room.code, outcome)
+        }
+    }
+
+    private fun reportRoomMemberOutcome(code: String, outcome: RoomMemberState) {
+        ownOutcomeReportedForRoomCode = code
+        // Optimistically update local member list so results screen can trigger immediately for the last finisher
+        _roomState.update { state ->
+            val updatedMembers = state.members.map { member ->
+                if (member.userId == currentUserId) member.copy(state = outcome.name) else member
+            }
+            state.copy(members = updatedMembers)
+        }
+        val room = _roomState.value.activeRoom
+        if (room != null) {
+            evaluateRoomCompletion(room, _roomState.value.members)
+        }
+        viewModelScope.launch {
+            val res = repository.updateRoomMemberState(currentUserId, code, outcome)
+            if (res.isFailure) {
+                _roomState.update { it.copy(connectionWarning = true) }
+            }
+        }
+    }
+
+    private fun evaluateRoomCompletion(room: StudyRoom, members: List<RoomMember>) {
+        if (members.isEmpty()) return
+        val status = room.statusEnum()
+        if (status != RoomStatus.RUNNING && status != RoomStatus.ENDED) return
+
+        val allFinishedOrQuit = members.all { member ->
+            val state = member.stateEnum()
+            state == RoomMemberState.DONE || state == RoomMemberState.QUIT
+        }
+        if (allFinishedOrQuit) {
+            _roomState.update { it.copy(showResultsDialog = true, isModalOpen = false) }
+            if (room.hostId == currentUserId &&
+                status == RoomStatus.RUNNING &&
+                hasAutoEndedRoomCode != room.code
+            ) {
+                hasAutoEndedRoomCode = room.code
+                viewModelScope.launch {
+                    repository.endStudyRoom(currentUserId, room.code)
+                }
+            }
+        }
+    }
+
+    private fun cancelRoomJobs() {
+        roomObserveJob?.cancel()
+        roomMembersObserveJob?.cancel()
+        roomHeartbeatJob?.cancel()
+        roomClockJob?.cancel()
+        roomObserveJob = null
+        roomMembersObserveJob = null
+        roomHeartbeatJob = null
+        roomClockJob = null
+    }
+
+    private fun clearActiveRoomState() {
+        cancelRoomJobs()
+        syncedTimerStartedForRoomCode = null
+        ownOutcomeReportedForRoomCode = null
+        hasAutoEndedRoomCode = null
+        _roomState.value = StudyRoomUiState()
+    }
+
     override fun onCleared() {
         super.onCleared()
         timerJob?.cancel()
+        quizJob?.cancel()
+        cancelRoomJobs()
         audioEngine.release()
     }
 
     private companion object {
         const val TAG = "QuietDeskVM"
         const val STOP_TIMEOUT_MILLIS = 5000L
+        const val ROOM_CLOCK_TICK_MS = 15_000L
     }
 }
