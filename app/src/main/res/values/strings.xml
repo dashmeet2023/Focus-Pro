@@ -1,0 +1,104 @@
+<resources>
+    <string name="app_name">QuietDesk</string>
+
+    <!-- Navigation -->
+    <string name="nav_focus">Focus</string>
+    <string name="nav_tasks">Plan</string>
+    <string name="nav_insights">Insights</string>
+    <string name="nav_shield">Shield</string>
+
+    <!-- Auth Screen -->
+    <string name="auth_headline">Study without the noise.</string>
+    <string name="auth_subtitle">Silence notifications, park stray thoughts, and protect your deep focus blocks across devices.</string>
+    <string name="auth_feature_dnd_title">Automatic Do Not Disturb</string>
+    <string name="auth_feature_dnd_desc">Mutes distracting pings the moment your study timer starts.</string>
+    <string name="auth_feature_lock_title">Strict Focus Shield</string>
+    <string name="auth_feature_lock_desc">Tracks app-switching urges so you build true unbroken concentration.</string>
+    <string name="auth_feature_lot_title">Distraction Parking Lot</string>
+    <string name="auth_feature_lot_desc">Capture intrusive thoughts in two seconds and revisit them on your break.</string>
+    <string name="auth_sign_in_google">Sign in with Google</string>
+    <string name="auth_hero_content_desc">Calm study desk lit by a warm amber lamp</string>
+
+    <!-- Focus Screen -->
+    <string name="focus_phase_study">DEEP STUDY</string>
+    <string name="focus_phase_break">REST BREAK</string>
+    <string name="focus_start">Start Focus</string>
+    <string name="focus_start_break">Start Break</string>
+    <string name="focus_pause">Pause</string>
+    <string name="focus_resume">Resume</string>
+    <string name="focus_finish_log">Finish &amp; Log</string>
+    <string name="focus_reset">Reset</string>
+    <string name="focus_skip_break">Skip Break</string>
+    <string name="focus_park_thought_cta">Park a distracting thought</string>
+    <string name="focus_park_dialog_title">Distraction Parking Lot</string>
+    <string name="focus_park_dialog_hint">Write down what pulled your attention (e.g. reply to text) and get right back to studying.</string>
+    <string name="focus_park_save">Park &amp; Return</string>
+    <string name="focus_soundscape_title">Ambient Soundscape</string>
+    <string name="focus_soundscape_volume">Ambience Volume</string>
+    <string name="focus_dnd_active">DND Shield On</string>
+    <string name="focus_dnd_ready">DND Ready</string>
+    <string name="focus_dnd_setup">Enable DND</string>
+    <string name="focus_lock_active">Focus Lock</string>
+    <string name="focus_pinned_task_label">Current Study Goal</string>
+    <string name="focus_choose_task">Pin a study task (optional)</string>
+    <string name="focus_custom_minutes">Custom Duration</string>
+    <string name="focus_subject_label">Studying Subject</string>
+    <string name="focus_distraction_return_banner">Welcome back — you left QuietDesk during focus. Take a breath and return to your desk.</string>
+    <string name="focus_dismiss">Dismiss</string>
+    <string name="focus_cancel">Cancel</string>
+
+    <!-- Tasks & Parking Lot Screen -->
+    <string name="tasks_tab_plan">Study Plan</string>
+    <string name="tasks_tab_parking">Parking Lot</string>
+    <string name="tasks_add_fab">Add Study Task</string>
+    <string name="tasks_dialog_title">New Study Goal</string>
+    <string name="tasks_field_title">What are you studying?</string>
+    <string name="tasks_field_subject">Subject</string>
+    <string name="tasks_field_priority">Priority</string>
+    <string name="tasks_field_blocks">Focus Blocks</string>
+    <string name="tasks_save">Save Goal</string>
+    <string name="tasks_focus_now">Focus</string>
+    <string name="tasks_empty_title">A clear desk awaits</string>
+    <string name="tasks_empty_subtitle">Add your next chapter, problem set, or essay milestone to focus on one task at a time.</string>
+    <string name="parking_input_placeholder">Park a stray thought for your break…</string>
+    <string name="parking_add_desc">Add parked thought</string>
+    <string name="parking_empty_title">Mind completely clear</string>
+    <string name="parking_empty_subtitle">Whenever an urge to check your phone or look something up hits during study, drop it here and stay in flow.</string>
+    <string name="parking_clear_resolved">Clear Handled</string>
+    <string name="zen_illustration_desc">Minimalist hourglass and balanced stones illustration</string>
+
+    <!-- Insights Screen -->
+    <string name="insights_title">Focus Insights</string>
+    <string name="insights_today_progress">Today\'s Study Goal</string>
+    <string name="insights_streak_label">Day Streak</string>
+    <string name="insights_shield_score">Clean Focus</string>
+    <string name="insights_total_hours">Total Focused</string>
+    <string name="insights_weekly_chart">Last 7 Days</string>
+    <string name="insights_by_subject">By Subject</string>
+    <string name="insights_recent_sessions">Recent Sessions</string>
+    <string name="insights_empty_title">No focus sessions yet</string>
+    <string name="insights_empty_subtitle">Complete your first study block to track streaks, subject mastery, and distraction-free focus scores.</string>
+    <string name="insights_zero_distractions">Zero Distractions</string>
+
+    <!-- Shield & Profile Screen -->
+    <string name="shield_title">Distraction Shield</string>
+    <string name="shield_dnd_card_title">Do Not Disturb Access</string>
+    <string name="shield_dnd_granted">Granted — notifications auto-silence during study blocks.</string>
+    <string name="shield_dnd_missing">Allow QuietDesk to silence incoming alerts automatically while your study timer runs.</string>
+    <string name="shield_dnd_grant_btn">Open DND Settings</string>
+    <string name="shield_auto_dnd_title">Auto-Silence Notifications</string>
+    <string name="shield_auto_dnd_desc">Turn on Android Do Not Disturb when starting a focus block and restore it afterward.</string>
+    <string name="shield_strict_lock_title">Strict Focus Lock</string>
+    <string name="shield_strict_lock_desc">Detect when you switch away to other apps during study and log a distraction slip.</string>
+    <string name="shield_keep_awake_title">Desk Mode (Keep Screen On)</string>
+    <string name="shield_keep_awake_desc">Keep the minimalist timer visible so you never have to unlock your phone and see alerts.</string>
+    <string name="shield_daily_goal_title">Daily Study Goal</string>
+    <string name="shield_default_sound_title">Default Study Ambience</string>
+    <string name="shield_sign_out">Sign Out</string>
+    <string name="shield_guest_title">Guest Mode (Local)</string>
+    <string name="shield_guest_desc">Sign in with Google anytime to back up and sync your study sessions, tasks, and streaks across devices.</string>
+    <string name="shield_tips_title">Study Hygiene Rituals</string>
+    <string name="shield_tip_1">Place your phone flat on your desk with Desk Mode on so the timer anchors your attention.</string>
+    <string name="shield_tip_2">Never fight a random thought—park it in the Parking Lot in 2 seconds and return immediately.</string>
+    <string name="shield_tip_3">Step away from screens during rest breaks so your working memory consolidates what you studied.</string>
+</resources>

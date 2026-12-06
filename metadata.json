@@ -1,0 +1,6 @@
+{
+  "name": "QuietDesk",
+  "description": "A distraction-free study sanctuary with deep focus timers, Do Not Disturb shield, ambient soundscapes, distraction parking lot, and synced study progress.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

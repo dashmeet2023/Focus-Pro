@@ -1,0 +1,232 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default-deny all reads and writes
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // --- Entity Validation Blueprints ---
+
+    function isValidUserProfile(data) {
+      return data.userId is string &&
+             data.userId == request.auth.uid &&
+             data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.displayName is string &&
+             data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             data.dailyGoalMinutes is int &&
+             data.dailyGoalMinutes >= 10 && data.dailyGoalMinutes <= 720 &&
+             data.autoDndEnabled is bool &&
+             data.strictFocusEnabled is bool &&
+             data.keepScreenOn is bool &&
+             data.defaultSoundscape is string &&
+             data.defaultSoundscape in ['NONE', 'BROWN_NOISE', 'SOFT_RAIN', 'FOCUS_HUM'] &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidStudyTask(data) {
+      return data.userId is string &&
+             data.userId == request.auth.uid &&
+             data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.title is string &&
+             data.title.size() >= 1 && data.title.size() <= 140 &&
+             data.subject is string &&
+             data.subject.size() >= 1 && data.subject.size() <= 50 &&
+             data.priority is string &&
+             data.priority in ['LOW', 'MEDIUM', 'HIGH'] &&
+             data.estimatedBlocks is int &&
+             data.estimatedBlocks >= 1 && data.estimatedBlocks <= 12 &&
+             data.completedBlocks is int &&
+             data.completedBlocks >= 0 && data.completedBlocks <= 50 &&
+             data.completed is bool &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidStudySession(data) {
+      return data.userId is string &&
+             data.userId == request.auth.uid &&
+             data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.subject is string &&
+             data.subject.size() >= 1 && data.subject.size() <= 50 &&
+             data.mode is string &&
+             data.mode in ['POMODORO', 'DEEP_WORK', 'SPRINT', 'EXAM', 'CUSTOM'] &&
+             data.plannedMinutes is int &&
+             data.plannedMinutes >= 1 && data.plannedMinutes <= 240 &&
+             data.actualMinutes is int &&
+             data.actualMinutes >= 1 && data.actualMinutes <= 240 &&
+             data.distractionCount is int &&
+             data.distractionCount >= 0 && data.distractionCount <= 100 &&
+             data.completedFull is bool &&
+             (!('taskTitle' in data) || data.taskTitle == null || (data.taskTitle is string && data.taskTitle.size() >= 1 && data.taskTitle.size() <= 140)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidParkedThought(data) {
+      return data.userId is string &&
+             data.userId == request.auth.uid &&
+             data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.content is string &&
+             data.content.size() >= 1 && data.content.size() <= 240 &&
+             data.resolved is bool &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    // --- Collection Rules ---
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'displayName', 'dailyGoalMinutes',
+                         'autoDndEnabled', 'strictFocusEnabled', 'keepScreenOn',
+                         'defaultSoundscape', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'displayName', 'dailyGoalMinutes',
+                         'autoDndEnabled', 'strictFocusEnabled', 'keepScreenOn',
+                         'defaultSoundscape', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidUserProfile(incoming());
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidUserProfile(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         // Action: Update study preferences & shield toggles
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'displayName', 'dailyGoalMinutes', 'autoDndEnabled',
+                           'strictFocusEnabled', 'keepScreenOn', 'defaultSoundscape', 'updatedAt'
+                         ])
+                       );
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      // Study Tasks subcollection
+      match /tasks/{taskId} {
+        allow get: if isOwner(userId) && isValidId(taskId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(taskId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'title', 'subject', 'priority',
+                           'estimatedBlocks', 'completedBlocks', 'completed',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'title', 'subject', 'priority',
+                           'estimatedBlocks', 'completedBlocks', 'completed',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidStudyTask(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(taskId) &&
+                         isValidStudyTask(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           // Action: Toggle completion status
+                           incoming().diff(existing()).affectedKeys().hasOnly(['completed', 'updatedAt']) ||
+                           // Action: Increment completed focus blocks
+                           incoming().diff(existing()).affectedKeys().hasOnly(['completedBlocks', 'updatedAt']) ||
+                           // Action: Edit task details
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'title', 'subject', 'priority', 'estimatedBlocks', 'completed', 'updatedAt'
+                           ])
+                         );
+
+        allow delete: if isOwner(userId) && isValidId(taskId);
+      }
+
+      // Study Sessions subcollection (immutable audit log of focus blocks)
+      match /sessions/{sessionId} {
+        allow get: if isOwner(userId) && isValidId(sessionId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(sessionId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'subject', 'mode', 'plannedMinutes',
+                           'actualMinutes', 'distractionCount', 'completedFull',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'subject', 'mode', 'plannedMinutes',
+                           'actualMinutes', 'distractionCount', 'completedFull',
+                           'taskTitle', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidStudySession(incoming());
+
+        allow update: if false;
+
+        allow delete: if isOwner(userId) && isValidId(sessionId);
+      }
+
+      // Distraction Parking Lot subcollection
+      match /parking_lot/{noteId} {
+        allow get: if isOwner(userId) && isValidId(noteId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(noteId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'content', 'resolved', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'content', 'resolved', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidParkedThought(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(noteId) &&
+                         isValidParkedThought(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           // Action: Toggle resolved state
+                           incoming().diff(existing()).affectedKeys().hasOnly(['resolved', 'updatedAt']) ||
+                           // Action: Edit parked thought text
+                           incoming().diff(existing()).affectedKeys().hasOnly(['content', 'updatedAt'])
+                         );
+
+        allow delete: if isOwner(userId) && isValidId(noteId);
+      }
+    }
+  }
+}
