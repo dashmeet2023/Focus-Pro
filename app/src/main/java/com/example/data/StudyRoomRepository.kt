@@ -2,10 +2,12 @@ package com.example.data
 
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
@@ -27,6 +29,36 @@ class StudyRoomRepository(
     private val auth: FirebaseAuth
 ) {
     private class RoomCodeCollisionException : Exception("Room code already in use")
+
+    @Volatile
+    private var serverTimeOffsetMs: Long = 0L
+
+    fun getServerTimeOffsetMs(): Long = serverTimeOffsetMs
+
+    private suspend fun calibrateServerTimeOffset(
+        memberRef: DocumentReference,
+        localTimeAtWrite: Long
+    ): Long {
+        return try {
+            val snap = withTimeout(HEARTBEAT_TIMEOUT_MS) {
+                memberRef.get(Source.SERVER).await()
+            }
+            val serverMillis = snap.getTimestamp("lastSeen")?.toDate()?.time
+            if (serverMillis != null) {
+                val offset = serverMillis - localTimeAtWrite
+                serverTimeOffsetMs = offset
+                offset
+            } else {
+                serverTimeOffsetMs
+            }
+        } catch (timeout: TimeoutCancellationException) {
+            serverTimeOffsetMs
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            serverTimeOffsetMs
+        }
+    }
 
     private fun requireUserId(expectedUid: String? = null): String {
         val uid = auth.currentUser?.uid
@@ -86,6 +118,7 @@ class StudyRoomRepository(
                 docPath = roomRef.path
 
                 try {
+                    val localTimeAtWrite = System.currentTimeMillis()
                     val createdRoom = withTimeout(ROOM_OP_TIMEOUT_MS) {
                         db.runTransaction { tx ->
                             val existing = tx.get(roomRef)
@@ -122,6 +155,7 @@ class StudyRoomRepository(
                             )
                         }.await()
                     }
+                    calibrateServerTimeOffset(memberRef, localTimeAtWrite)
                     return Result.success(createdRoom)
                 } catch (collision: RoomCodeCollisionException) {
                     lastCollision = collision
@@ -165,7 +199,8 @@ class StudyRoomRepository(
             val roomRef = db.collection("rooms").document(code)
             val memberRef = roomRef.collection("members").document(uid)
 
-            val joinedRoom = withTimeout(ROOM_OP_TIMEOUT_MS) {
+            val localTimeAtWrite = System.currentTimeMillis()
+            val (joinedRoom, wasAlreadyMember) = withTimeout(ROOM_OP_TIMEOUT_MS) {
                 db.runTransaction { tx ->
                     val roomSnap = tx.get(roomRef)
                     if (!roomSnap.exists()) {
@@ -179,17 +214,6 @@ class StudyRoomRepository(
                     val status = room.statusEnum()
                     if (status == RoomStatus.ENDED) {
                         throw StudyRoomException(StudyRoomErrorCode.ROOM_ENDED)
-                    }
-
-                    if (status == RoomStatus.RUNNING) {
-                        val remaining = RoomCodeGenerator.calculateRemainingSeconds(
-                            focusMinutes = room.focusMinutes.toInt(),
-                            startAtMillis = room.startAt?.toDate()?.time,
-                            nowMillis = System.currentTimeMillis()
-                        )
-                        if (remaining <= MIN_JOINABLE_REMAINING_SECONDS) {
-                            throw StudyRoomException(StudyRoomErrorCode.SESSION_EXPIRED)
-                        }
                     }
 
                     val alreadyMember = uid in room.memberUids
@@ -212,14 +236,20 @@ class StudyRoomRepository(
                     }
 
                     if (existingMemberDoc?.exists() == true) {
-                        tx.update(
-                            memberRef,
-                            mapOf(
-                                "displayName" to safeName,
-                                "state" to initialState,
-                                "lastSeen" to FieldValue.serverTimestamp()
+                        val existingState = RoomMemberState.fromRaw(existingMemberDoc.getString("state"))
+                        if (existingState == RoomMemberState.QUIT || existingState == RoomMemberState.DONE) {
+                            // Terminal states only permit updating lastSeen
+                            tx.update(memberRef, mapOf("lastSeen" to FieldValue.serverTimestamp()))
+                        } else {
+                            tx.update(
+                                memberRef,
+                                mapOf(
+                                    "displayName" to safeName,
+                                    "state" to initialState,
+                                    "lastSeen" to FieldValue.serverTimestamp()
+                                )
                             )
-                        )
+                        }
                     } else {
                         tx.set(
                             memberRef,
@@ -233,8 +263,30 @@ class StudyRoomRepository(
                         )
                     }
 
-                    room.copy(code = code, memberUids = updatedUids)
+                    room.copy(code = code, memberUids = updatedUids) to alreadyMember
                 }.await()
+            }
+
+            // Read back member's server-assigned lastSeen to compute server clock offset
+            val offset = calibrateServerTimeOffset(memberRef, localTimeAtWrite)
+
+            if (joinedRoom.statusEnum() == RoomStatus.RUNNING) {
+                val adjustedNowMs = System.currentTimeMillis() + offset
+                val remaining = RoomCodeGenerator.calculateRemainingSeconds(
+                    focusMinutes = joinedRoom.focusMinutes.toInt(),
+                    startAtMillis = joinedRoom.startAt?.toDate()?.time,
+                    nowMillis = adjustedNowMs
+                )
+                if (remaining <= MIN_JOINABLE_REMAINING_SECONDS) {
+                    if (!wasAlreadyMember) {
+                        runCatching {
+                            withTimeout(HEARTBEAT_TIMEOUT_MS) {
+                                memberRef.delete().await()
+                            }
+                        }
+                    }
+                    return Result.failure(StudyRoomException(StudyRoomErrorCode.SESSION_EXPIRED))
+                }
             }
             Result.success(joinedRoom)
         } catch (timeout: TimeoutCancellationException) {

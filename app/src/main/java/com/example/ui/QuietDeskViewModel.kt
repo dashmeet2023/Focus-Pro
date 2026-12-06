@@ -152,6 +152,7 @@ class QuietDeskViewModel(
     private var syncedTimerStartedForRoomCode: String? = null
     private var ownOutcomeReportedForRoomCode: String? = null
     private var hasAutoEndedRoomCode: String? = null
+    private var roomServerTimeOffsetMs: Long = 0L
     private var hasAppliedInitialProfileSoundscape = false
 
     // Deadline-based monotonic timer tracking (SystemClock.elapsedRealtime)
@@ -1114,6 +1115,7 @@ class QuietDeskViewModel(
                     syncedTimerStartedForRoomCode = null
                     ownOutcomeReportedForRoomCode = null
                     hasAutoEndedRoomCode = null
+                    roomServerTimeOffsetMs = repository.getRoomServerTimeOffsetMs()
                     _roomState.update {
                         it.copy(
                             activeRoom = room,
@@ -1123,7 +1125,7 @@ class QuietDeskViewModel(
                             errorCode = null,
                             connectionWarning = false,
                             showResultsDialog = false,
-                            clockNowMillis = System.currentTimeMillis()
+                            clockNowMillis = adjustedRoomNowMillis()
                         )
                     }
                     attachRoomListeners(room.code)
@@ -1154,6 +1156,7 @@ class QuietDeskViewModel(
                     syncedTimerStartedForRoomCode = null
                     ownOutcomeReportedForRoomCode = null
                     hasAutoEndedRoomCode = null
+                    roomServerTimeOffsetMs = repository.getRoomServerTimeOffsetMs()
                     val openLobby = room.statusEnum() == RoomStatus.WAITING
                     _roomState.update {
                         it.copy(
@@ -1164,7 +1167,7 @@ class QuietDeskViewModel(
                             errorCode = null,
                             connectionWarning = false,
                             showResultsDialog = false,
-                            clockNowMillis = System.currentTimeMillis()
+                            clockNowMillis = adjustedRoomNowMillis()
                         )
                     }
                     attachRoomListeners(room.code)
@@ -1281,7 +1284,7 @@ class QuietDeskViewModel(
                         it.copy(
                             members = members,
                             connectionWarning = false,
-                            clockNowMillis = System.currentTimeMillis()
+                            clockNowMillis = adjustedRoomNowMillis()
                         )
                     }
                     val room = _roomState.value.activeRoom
@@ -1307,17 +1310,19 @@ class QuietDeskViewModel(
         roomClockJob = viewModelScope.launch {
             while (true) {
                 delay(ROOM_CLOCK_TICK_MS)
-                _roomState.update { it.copy(clockNowMillis = System.currentTimeMillis()) }
+                _roomState.update { it.copy(clockNowMillis = adjustedRoomNowMillis()) }
             }
         }
     }
+
+    private fun adjustedRoomNowMillis(): Long = System.currentTimeMillis() + roomServerTimeOffsetMs
 
     private fun onRoomSnapshotReceived(room: StudyRoom) {
         _roomState.update {
             it.copy(
                 activeRoom = room,
                 connectionWarning = false,
-                clockNowMillis = System.currentTimeMillis()
+                clockNowMillis = adjustedRoomNowMillis()
             )
         }
         when (room.statusEnum()) {
@@ -1354,7 +1359,7 @@ class QuietDeskViewModel(
         val remainingSeconds = RoomCodeGenerator.calculateRemainingSeconds(
             focusMinutes = focusMinutes,
             startAtMillis = room.startAt?.toDate()?.time,
-            nowMillis = System.currentTimeMillis()
+            nowMillis = adjustedRoomNowMillis()
         )
 
         _roomState.update { it.copy(isModalOpen = false, errorCode = null) }

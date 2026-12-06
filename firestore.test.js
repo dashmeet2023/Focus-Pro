@@ -623,7 +623,7 @@ test("Group Study Rooms: member joins, reads members, updates only own doc, and 
     bobDb.collection("rooms").doc(code).collection("members").get()
   );
 
-  // Bob can update ONLY his own member doc (heartbeat & state transitions)
+  // Bob can update ONLY his own member doc (valid transitions: WAITING -> FOCUSING -> QUIT)
   await assertSucceeds(
     bobDb.collection("rooms").doc(code).collection("members").doc(BOB_UID).update({
       state: "FOCUSING",
@@ -636,8 +636,16 @@ test("Group Study Rooms: member joins, reads members, updates only own doc, and 
       lastSeen: pastDate(500),
     })
   );
+
+  // Alice transitions WAITING -> FOCUSING -> DONE
   await assertSucceeds(
-    bobDb.collection("rooms").doc(code).collection("members").doc(BOB_UID).update({
+    aliceDb.collection("rooms").doc(code).collection("members").doc(ALICE_UID).update({
+      state: "FOCUSING",
+      lastSeen: pastDate(700),
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("rooms").doc(code).collection("members").doc(ALICE_UID).update({
       state: "DONE",
       lastSeen: pastDate(300),
     })
@@ -697,4 +705,75 @@ test("Group Study Rooms: member joins, reads members, updates only own doc, and 
       .doc(user21)
       .set(validRoomMember(user21, "Student 21", "WAITING"))
   );
+});
+
+test("Group Study Rooms: member state transitions are strictly enforced and QUIT/DONE are final", async () => {
+  const code = "T7R5K3";
+  const CHARLIE_UID = "charlie_student_3";
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db
+      .collection("rooms")
+      .doc(code)
+      .set(validRoom(ALICE_UID, { memberUids: [ALICE_UID, BOB_UID, CHARLIE_UID] }));
+    const membersCol = db.collection("rooms").doc(code).collection("members");
+    await membersCol.doc(ALICE_UID).set(validRoomMember(ALICE_UID, "Alice", "WAITING"));
+    await membersCol.doc(BOB_UID).set(validRoomMember(BOB_UID, "Bob", "WAITING"));
+    await membersCol.doc(CHARLIE_UID).set(validRoomMember(CHARLIE_UID, "Charlie", "WAITING"));
+  });
+
+  const aliceMemberRef = aliceDb.collection("rooms").doc(code).collection("members").doc(ALICE_UID);
+  const bobMemberRef = bobDb.collection("rooms").doc(code).collection("members").doc(BOB_UID);
+  const charlieMemberRef = charlieDb.collection("rooms").doc(code).collection("members").doc(CHARLIE_UID);
+
+  // WAITING -> DONE is forbidden
+  await assertFails(
+    aliceMemberRef.update({ state: "DONE", lastSeen: pastDate(900) })
+  );
+
+  // WAITING -> QUIT (leaving) is allowed
+  await assertSucceeds(
+    charlieMemberRef.update({ state: "QUIT", lastSeen: pastDate(900) })
+  );
+
+  // WAITING -> FOCUSING is allowed
+  await assertSucceeds(
+    aliceMemberRef.update({ state: "FOCUSING", lastSeen: pastDate(800) })
+  );
+  await assertSucceeds(
+    bobMemberRef.update({ state: "FOCUSING", lastSeen: pastDate(800) })
+  );
+
+  // FOCUSING -> WAITING is forbidden
+  await assertFails(
+    aliceMemberRef.update({ state: "WAITING", lastSeen: pastDate(700) })
+  );
+
+  // FOCUSING -> DONE is allowed (Alice), FOCUSING -> QUIT is allowed (Bob)
+  await assertSucceeds(
+    aliceMemberRef.update({ state: "DONE", lastSeen: pastDate(600) })
+  );
+  await assertSucceeds(
+    bobMemberRef.update({ state: "QUIT", lastSeen: pastDate(600) })
+  );
+
+  // DONE is final: cannot transition to QUIT, FOCUSING, or WAITING, and cannot change displayName
+  await assertFails(aliceMemberRef.update({ state: "QUIT", lastSeen: pastDate(400) }));
+  await assertFails(aliceMemberRef.update({ state: "FOCUSING", lastSeen: pastDate(400) }));
+  await assertFails(aliceMemberRef.update({ state: "WAITING", lastSeen: pastDate(400) }));
+  await assertFails(aliceMemberRef.update({ displayName: "Alice Renamed", lastSeen: pastDate(400) }));
+  // Only lastSeen may change when DONE
+  await assertSucceeds(aliceMemberRef.update({ lastSeen: pastDate(300) }));
+
+  // QUIT is final: cannot transition to DONE, FOCUSING, or WAITING, and cannot change displayName
+  await assertFails(bobMemberRef.update({ state: "DONE", lastSeen: pastDate(400) }));
+  await assertFails(bobMemberRef.update({ state: "FOCUSING", lastSeen: pastDate(400) }));
+  await assertFails(bobMemberRef.update({ state: "WAITING", lastSeen: pastDate(400) }));
+  await assertFails(bobMemberRef.update({ displayName: "Bob Renamed", lastSeen: pastDate(400) }));
+  // Only lastSeen may change when QUIT
+  await assertSucceeds(bobMemberRef.update({ lastSeen: pastDate(300) }));
 });

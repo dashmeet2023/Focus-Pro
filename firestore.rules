@@ -408,9 +408,25 @@ service cloud.firestore {
                          isValidRoomMember(incoming(), memberId) &&
                          incoming().userId == existing().userId &&
                          incoming().joinedAt == existing().joinedAt &&
-                         incoming().diff(existing()).affectedKeys().hasOnly([
-                           'state', 'lastSeen', 'displayName'
-                         ]);
+                         (
+                           // Terminal states (QUIT / DONE): only lastSeen may change
+                           (
+                             existing().state in ['QUIT', 'DONE'] &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['lastSeen'])
+                           ) ||
+                           // Non-terminal states (WAITING / FOCUSING): only allowed transitions or metadata/heartbeat
+                           (
+                             existing().state in ['WAITING', 'FOCUSING'] &&
+                             incoming().diff(existing()).affectedKeys().hasOnly([
+                               'state', 'lastSeen', 'displayName'
+                             ]) &&
+                             (
+                               incoming().state == existing().state ||
+                               (existing().state == 'WAITING' && incoming().state in ['FOCUSING', 'QUIT']) ||
+                               (existing().state == 'FOCUSING' && incoming().state in ['QUIT', 'DONE'])
+                             )
+                           )
+                         );
 
         allow delete: if isOwner(memberId) &&
                          isValidRoomCode(code) &&

@@ -5,10 +5,7 @@ import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.GenerativeBackend
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
@@ -54,7 +51,7 @@ class QuizGenerator {
     /**
      * Generates exactly 5 multiple-choice active-recall questions for the study topic.
      * Uses structured JSON schema output and a 15-second total timeout budget with automatic
-     * transient failover to Gemini 3.5 Flash-Lite. Never throws; returns Result.failure on error.
+     * failover to Gemini 3.5 Flash-Lite on any primary failure. Never throws; returns Result.failure on error.
      */
     suspend fun generateQuiz(
         subject: String,
@@ -82,7 +79,7 @@ class QuizGenerator {
 
         return try {
             val rawJson = withTimeout(TOTAL_TIMEOUT_MS) {
-                runWithTransientFallback { model ->
+                runWithFallback { model ->
                     val buffer = StringBuilder()
                     model.generateContentStream(prompt).collect { chunk ->
                         val delta = chunk.text
@@ -105,62 +102,30 @@ class QuizGenerator {
         }
     }
 
-    private suspend fun <T> runWithTransientFallback(
+    private suspend fun <T> runWithFallback(
         block: suspend (GenerativeModel) -> T
     ): T {
         try {
             return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary quiz model timed out; falling back to $FALLBACK_MODEL", e)
+            Log.w(TAG, "Primary quiz model ($PRIMARY_MODEL) timed out; falling back to $FALLBACK_MODEL", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) {
-                throw e
-            }
-            Log.w(TAG, "Primary quiz model hit transient error; falling back to $FALLBACK_MODEL", e)
+            Log.w(TAG, "Primary quiz model ($PRIMARY_MODEL) failed; falling back to $FALLBACK_MODEL", e)
         }
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
     }
 
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) {
-            return true
-        }
-        if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-                return false
-            }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
-        }
-        return false
-    }
-
     companion object {
         private const val TAG = "QuizGenerator"
-        private const val PRIMARY_MODEL = "gemini-3.8-flash"
+        private const val PRIMARY_MODEL = "gemini-3.6-flash"
         private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
         private const val TOTAL_TIMEOUT_MS = 15_000L
         private const val PRIMARY_TIMEOUT_MS = 8_500L
         private const val FALLBACK_TIMEOUT_MS = 6_500L
         const val REQUIRED_QUESTION_COUNT = 5
-
-        private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
-        private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
-        private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
-            "unavailable",
-            "overloaded",
-            "high demand",
-            "resource exhausted",
-            "resource_exhausted",
-            "quota",
-            "rate limit",
-            "too many requests",
-            "deadline exceeded"
-        )
 
         private val quizQuestionSchema = Schema.obj(
             properties = mapOf(

@@ -559,4 +559,6 @@ class QuietDeskRepository(
 
     override suspend fun leaveWaitingRoom(userId: String, code: String): Result<Unit> =
         roomRepo.leaveWaitingRoom(userId, code)
+
+    override fun getRoomServerTimeOffsetMs(): Long = roomRepo.getServerTimeOffsetMs()
 }

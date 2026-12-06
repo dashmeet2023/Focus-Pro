@@ -79,6 +79,7 @@ interface QuietDeskDataSource {
     ): Result<Unit>
     suspend fun sendRoomHeartbeat(userId: String, code: String): Result<Unit>
     suspend fun leaveWaitingRoom(userId: String, code: String): Result<Unit>
+    fun getRoomServerTimeOffsetMs(): Long = 0L
 }
 
 /**
@@ -323,4 +324,6 @@ class LocalPreviewDataSource : QuietDeskDataSource {
 
     override suspend fun leaveWaitingRoom(userId: String, code: String): Result<Unit> =
         Result.success(Unit)
+
+    override fun getRoomServerTimeOffsetMs(): Long = 0L
 }
